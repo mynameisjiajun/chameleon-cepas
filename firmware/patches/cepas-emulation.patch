@@ -693,6 +693,21 @@ index ec55afd..f0c6035 100644
                 "Regenerate the repair class when request or run bounds change");
  
  static const repair_entry_t repair_entries[] = {
+diff --git a/firmware/application/src/services/slot_image.c b/firmware/application/src/services/slot_image.c
+index f9a2b13..5bc1cc1 100644
+--- a/firmware/application/src/services/slot_image.c
++++ b/firmware/application/src/services/slot_image.c
+@@ -67,7 +67,9 @@ bool slot_image_shape(tag_specific_type_t type, slot_image_shape_t *shape) {
+ }
+ 
+ static bool st25tb_identity(const uint8_t *image) {
+-    return image[7] == 0xd0 && image[6] == 2 && image[5] == 0x33;
++    /* Accept genuine ST25TB (D0 02 33) or CEPAS card (CE AB 14) */
++    return (image[7] == 0xd0 && image[6] == 2 && image[5] == 0x33) ||
++           (image[5] == 0xCE && image[6] == 0xAB && image[7] == 0x14);
+ }
+ 
+ /* Version 1: version, type BE16, unit bytes, memory bytes BE16, UID length,
 diff --git a/software/web/src/documents/hf-image.mjs b/software/web/src/documents/hf-image.mjs
 index 9fb9fcb..a0e5dc7 100644
 --- a/software/web/src/documents/hf-image.mjs
