@@ -11,8 +11,9 @@ Built on top of [ChameleonUnleashed](https://github.com/SecLabz/ChameleonUnleash
 | NFC-B card detection (REQB → ATQB) | ✅ Working |
 | ISO 14443-4B ATTRIB (session establishment) | ✅ Working |
 | CEPAS PUPI/ATQB emulation | ✅ Working |
-| ISO 14443-4 I-block APDU exchange | 🔧 In progress |
-| Full CEPAS purse/history reading | 🔧 Depends on I-block |
+| ISO 14443-4 S-block (DESELECT) exchange | ✅ Working |
+| ISO 14443-4 I-block APDU exchange | ❌ Blocked at the card (see below) |
+| Full CEPAS purse/history reading | ❌ Blocked — needs the I-block |
 
 ## Hardware Requirements
 
@@ -131,7 +132,7 @@ docker run --platform linux/amd64 --rm -v "$(pwd):/workdir" cu-build \
 
 ## Known Limitations
 
-- **I-block APDU exchange**: The SDR IQ decoder needs exact frame sizes. Variable-length APDU responses require trying multiple sizes. Currently failing to decode SELECT responses — likely needs decoder tuning or oscilloscope-level RF debugging.
+- **I-block APDU exchange (blocked at the card, not the decoder)**: REQB, ATTRIB and S(DESELECT) all work — the card enters ISO 14443-4 and answers S-blocks. But it stays **RF-silent** to I-blocks (even a 1-byte PCB-only I-block). Confirmed by dumping the raw IQ envelope after the I-block TX: it's flat noise, i.e. the card never transmits a response, so this is **not** a decoder/frame-size problem. The card simply refuses our I-blocks (likely needs higher-layer framing/keys we don't have). Purse/history reading is abandoned as a result.
 - **Emulation scope**: Only emulates PUPI/ATQB level. Full CEPAS card emulation (with balance/purse data) requires working I-block exchange.
 - **Hardware dependent**: Only works on Chameleon Ultra clones with Ci522/FM17522 chip. Genuine MFRC522 cannot do Type B.
 - **Stack reduced**: Stack size reduced from 8192 to 7936 bytes to fit firmware in RAM.

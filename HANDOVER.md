@@ -21,19 +21,42 @@ Built on ChameleonUnleashed v2.2.0 firmware.
 6. **Web UI integration** (scan, save, enable in Unleashed web app)
 7. **GitHub Pages** hosted web app for phone BLE access
 
-## What's Left ❌
-**I-block APDU exchange** — the card enters ACTIVE state (confirmed by S(DESELECT) working) but doesn't respond to I-blocks (SELECT APDU). Tried all sizes 3-70 in single-timeslot chain exchange.
+## What's Left / Abandoned ❌
+**I-block APDU exchange — ROOT CAUSE FOUND (2026-12-02): the card is RF-silent to I-blocks.**
+REQB, ATTRIB and S(DESELECT) all work (card enters ISO 14443-4, answers S-blocks), but the
+card sends **no response** to any I-block — even a 1-byte PCB-only I-block. This was proven,
+not guessed: a temporary firmware diagnostic dumped the raw IQ envelope captured right after
+the I-block TX. A side-by-side chain test showed **ATTRIB+S(DESELECT) → clear modulation burst
++ decoded `C2 66 15`**, while **ATTRIB+I-block → flat noise, zero response**. So it is **NOT**
+a decoder / frame-size / SOF bug (the earlier theory below was wrong). The card simply refuses
+our I-blocks — most likely it expects higher-layer framing or cryptographic auth (CEPAS 3.0 /
+Calypso) that we can't satisfy. **Purse/history reading is abandoned.**
 
-### Root Cause Theory
-The IQ BPSK decoder (`nfcb_decode.c`) successfully decodes 3-byte responses (ATQB=14, ATTRIB=3, DESELECT=3) but can't find larger I-block responses. The signal may be present in the IQ samples but the decoder's SOF detection or CRC verification fails for larger frames.
+### Old (DISPROVEN) theory — kept for the record
+~~The IQ BPSK decoder can't find larger I-block responses; signal present but SOF/CRC fails.~~
+Disproven: the IQ dump shows there is no response signal at all. Don't re-chase decoder tuning.
 
-### Suggested Next Steps
-1. **IQ sample dump** — add firmware command to return raw 8192 IQ samples after I-block TX. Analyze in Python to see if card response signal is present.
-2. **Variable-length decoder** — modify `nfcb_decode_iq_checked` to scan for frames of any size at each SOF candidate (decode max bytes, try CRC at each position from max down to 3)
-3. **Minimal I-block test** — send empty I-block (just PCB=0x02, 1 byte), expect R(NAK) = 3 bytes. If this works, confirms larger TX frames work and issue is response decode.
+### If anyone revisits
+- The blocker is at the card/protocol layer, not the radio or decoder. Next step would be to
+  sniff a real EZ-Link ↔ terminal tap to learn the exact APDU/auth sequence the card expects.
+- Diagnostic scaffolding (temporary DEBUG 2317 IQ-envelope dump, `hf_radio_last_samples()`,
+  DESELECT-vs-SELECT comparison) was NOT committed — rebuild it from this note if needed.
 
 ## Key Bug Found & Fixed
 **ATTRIB Param2 nibble swap:** We had `(FSDI << 4) | 0x00 = 0x80` but correct encoding is `0x00 | FSDI = 0x08`. Upper nibble = bit rate, lower nibble = frame size. The swap sent a RESERVED bit rate value, causing the card to silently reject ATTRIB. Fixed → S(DESELECT) immediately started working.
+
+## Polish (2026-12-02)
+- **Ci522 RX gain unlock:** `SOFTWARE_RF_GAIN` in `rc522_raw.c` was `0x48` (33 dB); bumped to `0x78`
+  (48 dB, the chip max — the emulation path `STB_RF_GAIN` already uses `0x78`). More reader
+  sensitivity/range, no close-range regression (100% flat-on-antenna). Revert to `0x48` if close reads get flaky.
+- **`tools/cepas_read.py` reader-mode fix:** it never switched to reader mode, so after any
+  emulation the device was in tag mode and the CEPAS read failed with `DEVICE_MODE_ERROR (0x66)`
+  before touching the card. Now calls `set_device_reader_mode(True)` on connect.
+- **DESELECT probe buffer:** the inline S(DESELECT) test in `nfcb_cepas_read` passed a 10-byte
+  reply buffer where `hf_radio_exchange` requires ≥ `NFCV_READER_MAX_FRAME` (24) → always
+  returned `PAR_ERR (0x60)`. Bumped to 24 (cosmetic; the read path is abandoned anyway).
+- Firmware-only rebuilds: `build.sh` errors at the final `web_update.py --publish` step — ignore
+  it, `objects/chameleon-unleashed-app.zip` is already built before that line.
 
 ## GitHub Repos Referenced
 | Repo | What it has |

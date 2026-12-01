@@ -41,6 +41,12 @@ def main():
     com = ChameleonCom()
     com.open(port)
 
+    # Reader commands require reader mode; the device may be left in tag/emulation
+    # mode after emulating, which makes the CEPAS command fail with
+    # DEVICE_MODE_ERROR (0x66) before it ever reaches the card.
+    from chameleon_cmd import ChameleonCMD
+    ChameleonCMD(com).set_device_reader_mode(True)
+
     # Send the CEPAS read command
     print("Hold your EZ-Link/NETS card to the antenna...")
     print("Sending CEPAS read command...")
