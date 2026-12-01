@@ -659,3 +659,55 @@ index ec55afd..f0c6035 100644
                 "Regenerate the repair class when request or run bounds change");
  
  static const repair_entry_t repair_entries[] = {
+diff --git a/software/web/src/documents/hf-image.mjs b/software/web/src/documents/hf-image.mjs
+index 9fb9fcb..1a641e4 100644
+--- a/software/web/src/documents/hf-image.mjs
++++ b/software/web/src/documents/hf-image.mjs
+@@ -50,7 +50,21 @@ export function hfDocument(card) {
+       type = ST25TB.TYPE;
+     }
+   } else if (card.protocol === 'nfc_b') {
+-    kind = 'identity';
++    kind = 'st25tb';
++    type = ST25TB.TYPE;
++    /* Build a minimal card structure for display */
++    return {
++      type,
++      name: `CEPAS-${hex(card.pupi)}`,
++      kind,
++      unitBytes: 4,
++      card: { ...card, uid: [0,0,0,0,0,0xCE,0xAB,0x14], blocks: 16, block_size: 4,
++              chip_id: 0, system: [0,0,0,0] },
++      geometry: { name: `CEPAS-${hex(card.pupi)}`, blocks: 0 },
++      memory: Array(16).fill([0,0,0,0]),
++      locks: Array(16).fill(null),
++      warnings: [`CEPAS card · PUPI: ${hex(card.pupi)} · Use Send to → Slot to emulate`]
++    };
+   } else if (card.protocol === 'nfc_v') {
+     type = { SLIX: 1501, 'SLIX-L': 1500 }[name];
+   }
+diff --git a/software/web/src/documents/slot-image.mjs b/software/web/src/documents/slot-image.mjs
+index 3dd1e22..86fc828 100644
+--- a/software/web/src/documents/slot-image.mjs
++++ b/software/web/src/documents/slot-image.mjs
+@@ -231,6 +231,20 @@ export function encodeSlotImage(document) {
+ 
+   if (document.kind === 'st25tb') {
+     const { card, memory } = document;
++
++    /* NFC-B / CEPAS card: build a CEPAS magic image for the ST25TB slot */
++    if (card.protocol === 'nfc_b') {
++      const image = new Uint8Array(77);
++      /* CEPAS magic at bytes 5-7 */
++      image[5] = 0xCE; image[6] = 0xAB; image[7] = 0x14;
++      /* ATQB at bytes 8-19: 0x50 + PUPI(4) + AppData(4) + Protocol(3) */
++      image[8] = 0x50;
++      if (card.pupi) for (let i = 0; i < 4; i++) image[9 + i] = card.pupi[i];
++      if (card.application) for (let i = 0; i < 4; i++) image[13 + i] = card.application[i];
++      if (card.protocol_info) for (let i = 0; i < 3; i++) image[17 + i] = card.protocol_info[i];
++      return new Uint8Array([2, ...be16(2000), 0, 77, ...image]);
++    }
++
+     const system = card.system ?? document.capture?.system;
+     if (
+       document.type !== 2000 ||
