@@ -15,7 +15,7 @@ index 0a8fda1..22b9fd4 100644
  # Add standard libraries at the very end of the linker input, after all objects
  # that may need symbols provided by these libraries.
 diff --git a/firmware/application/src/app_cmd.c b/firmware/application/src/app_cmd.c
-index 3afa1e6..c5ad941 100644
+index 3afa1e6..4d0440d 100644
 --- a/firmware/application/src/app_cmd.c
 +++ b/firmware/application/src/app_cmd.c
 @@ -26,6 +26,7 @@
@@ -57,25 +57,27 @@ index 3afa1e6..c5ad941 100644
  static data_frame_tx_t *cmd_processor_hf_reader(uint16_t cmd, uint16_t status,
          uint16_t length, uint8_t *data) {
      uint8_t output[HF_READER_OUTPUT_BYTES];
-@@ -3336,6 +3361,8 @@ static cmd_data_map_t m_data_cmd_map[] = {
+@@ -3336,6 +3361,9 @@ static cmd_data_map_t m_data_cmd_map[] = {
      {    DATA_CMD_HF15_GET_SYSTEM_INFO,         NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_HF15_READ_BLOCK,              NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_HF14B_SCAN,                   NULL,                        cmd_processor_hf_reader,                     NULL                   },
 +    {    DATA_CMD_HF14B_CEPAS,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
 +    {    DATA_CMD_HF14B_EMU_SET_ATQB,           NULL,                        cmd_processor_hf14b_emu_set_atqb,            NULL                   },
++    {    DATA_CMD_HF14B_DEBUG,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_INFO,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_READ_BLOCK,            NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_DUMP,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
 diff --git a/firmware/application/src/data_cmd.h b/firmware/application/src/data_cmd.h
-index cf89f61..6e07075 100644
+index cf89f61..af353a3 100644
 --- a/firmware/application/src/data_cmd.h
 +++ b/firmware/application/src/data_cmd.h
-@@ -123,6 +123,8 @@
+@@ -123,6 +123,9 @@
  #define DATA_CMD_SLIX_PRIVACY_SCAN              (2312)
  #define DATA_CMD_HF15_WRITE_BLOCK               (2313)
  #define DATA_CMD_HF15_RAW                       (2314)
 +#define DATA_CMD_HF14B_CEPAS                    (2315)
 +#define DATA_CMD_HF14B_EMU_SET_ATQB             (2316)
++#define DATA_CMD_HF14B_DEBUG                    (2317)
  
  #define DATA_CMD_HF15_GET_IMAGE                 (4300)
  #define DATA_CMD_HF15_SET_IMAGE                 (4301)
@@ -162,7 +164,7 @@ index 0732727..62d5e18 100644
      STB_TX_SOF_ZEROS = 11,
      STB_TX_EOF_ZEROS = 11,
 diff --git a/firmware/application/src/rfid/reader/hf/hf_radio.c b/firmware/application/src/rfid/reader/hf/hf_radio.c
-index 2ae4f74..dc7cf4d 100644
+index 2ae4f74..795b515 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_radio.c
 +++ b/firmware/application/src/rfid/reader/hf/hf_radio.c
 @@ -101,6 +101,10 @@ static receive_window_t receive_window(size_t expected, bool hardware_tx) {
@@ -185,7 +187,7 @@ index 2ae4f74..dc7cf4d 100644
          return STATUS_PAR_ERR;
      }
      if (!rc522_raw_ready()) return STATUS_HF_ERR_STAT;
-@@ -290,6 +294,35 @@ bool hf_radio_expired(void) {
+@@ -290,6 +294,95 @@ bool hf_radio_expired(void) {
      return operation_elapsed >= operation_limit - HF_READER_CLEANUP_RESERVE_MS * HF_READER_CYCLES_PER_MS;
  }
  
@@ -218,15 +220,83 @@ index 2ae4f74..dc7cf4d 100644
 +    return STATUS_HF_TAG_NO;
 +}
 +
++/* Chain exchange: two NFC-B frames in a single radio timeslot.
++ * Avoids FWT timeout between ATTRIB and first I-block. */
++static uint8_t chain_buf1[16], chain_buf2[16];
++static size_t chain_len1, chain_len2, chain_exp1, chain_exp2;
++static uint8_t chain_rsp1[24], chain_rsp2[70];
++static size_t chain_got1, chain_got2;
++
++static void chain_window(void) {
++    /* TX ATTRIB — don't decode, just wait for card to process it */
++    memcpy(tx_frame, chain_buf1, chain_len1);
++    uint16_t c1 = nfcb_crc_b(tx_frame, chain_len1);
++    tx_frame[chain_len1] = c1; tx_frame[chain_len1+1] = c1 >> 8;
++    transfer.data = tx_frame;
++    transfer.length = chain_len1 + 2;
++    transfer.sample_count = 1024;
++    transfer.hardware_tx = false;
++    transfer.live = false;
++    rc522_raw_exchange(&transfer); /* TX ATTRIB + capture 1024 samples */
++    chain_got1 = 1;
++    
++    /* TX I-block — SKIP prepare_receive, go straight to TX+capture.
++     * The carrier is still on, card is in ACTIVE state. */
++    memcpy(tx_frame, chain_buf2, chain_len2);
++    uint16_t c2 = nfcb_crc_b(tx_frame, chain_len2);
++    tx_frame[chain_len2] = c2; tx_frame[chain_len2+1] = c2 >> 8;
++    transfer.data = tx_frame;
++    transfer.length = chain_len2 + 2;
++    transfer.sample_count = NFCB_ATQB_IQ_SAMPLES;
++    /* Call rc522_raw_exchange which does prepare_receive + settle + TX + capture */
++    rc522_raw_exchange(&transfer);
++}
++
++uint16_t hf_radio_chain_exchange(
++    const uint8_t *f1, size_t l1, size_t e1,
++    const uint8_t *f2, size_t l2, size_t e2,
++    uint8_t *r1, size_t *n1, uint8_t *r2, size_t *n2) {
++    if (l1 > 14 || l2 > 14 || !rc522_raw_ready()) return STATUS_PAR_ERR;
++    memcpy(chain_buf1, f1, l1); chain_len1 = l1; chain_exp1 = e1;
++    memcpy(chain_buf2, f2, l2); chain_len2 = l2; chain_exp2 = e2;
++    chain_got1 = chain_got2 = 0;
++    transfer.samples = hf_iq_prepare(false);
++    bool ran = rf_timeslot_run(READER_EXCHANGE_SLOT_US, true, false, chain_window);
++    
++    if (chain_got1) memcpy(r1, chain_rsp1, chain_got1);
++    *n1 = chain_got1;
++    
++    /* Decode I-block response AFTER timeslot (float decode too slow for in-timeslot) */
++    if (ran && chain_got1 && rc522_raw_ready()) {
++        unsigned off2; bool err2 = false;
++        chain_got2 = nfcb_decode_iq_checked(transfer.samples + 1,
++            NFCB_ATQB_IQ_SAMPLES, chain_exp2, chain_rsp2, &off2, &err2)
++            ? chain_exp2 : 0;
++    }
++    if (chain_got2) memcpy(r2, chain_rsp2, chain_got2);
++    *n2 = chain_got2;
++    
++    if (!ran || !chain_got1) return STATUS_HF_TAG_NO;
++    return chain_got2 ? STATUS_HF_TAG_OK : STATUS_HF_TAG_NO;
++}
++
  bool hf_radio_send(const uint8_t *data, size_t length) {
      if (profile == RADIO_NFCV || !data || !length || length > NFCB_TX_MAX_FRAME_BYTES - HF_READER_CRC_BYTES ||
              !rc522_raw_ready() || hf_radio_expired()) {
 diff --git a/firmware/application/src/rfid/reader/hf/hf_radio.h b/firmware/application/src/rfid/reader/hf/hf_radio.h
-index 3eb851e..e21b381 100644
+index 3eb851e..ce133e9 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_radio.h
 +++ b/firmware/application/src/rfid/reader/hf/hf_radio.h
-@@ -41,3 +41,10 @@ hf_tearoff_timing_t hf_radio_tearoff_timing_result(void);
+@@ -39,5 +39,18 @@ typedef struct {
+ void hf_radio_tearoff_timing(bool enabled);
+ hf_tearoff_timing_t hf_radio_tearoff_timing_result(void);
  
++/* Chain two NFC-B exchanges in a single radio timeslot (avoids FWT timeout) */
++uint16_t hf_radio_chain_exchange(
++    const uint8_t *f1, size_t l1, size_t e1,
++    const uint8_t *f2, size_t l2, size_t e2,
++    uint8_t *r1, size_t *n1, uint8_t *r2, size_t *n2);
++
  /* Send a Type B command without a reply, preserving its settling interval. */
  bool hf_radio_send(const uint8_t *data, size_t length);
 +
@@ -237,23 +307,24 @@ index 3eb851e..e21b381 100644
 +    const size_t *expected_sizes, size_t n_sizes,
 +    uint8_t *reply, size_t capacity, size_t *received);
 diff --git a/firmware/application/src/rfid/reader/hf/hf_reader.c b/firmware/application/src/rfid/reader/hf/hf_reader.c
-index 5b740e2..38c307c 100644
+index 5b740e2..7fa23cd 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_reader.c
 +++ b/firmware/application/src/rfid/reader/hf/hf_reader.c
-@@ -29,6 +29,7 @@ bool hf_reader_supports(uint16_t command) {
+@@ -29,6 +29,8 @@ bool hf_reader_supports(uint16_t command) {
      case DATA_CMD_HF15_GET_SYSTEM_INFO:
      case DATA_CMD_HF15_READ_BLOCK:
      case DATA_CMD_HF14B_SCAN:
 +    case DATA_CMD_HF14B_CEPAS:
++    case DATA_CMD_HF14B_DEBUG:
      case DATA_CMD_ST25TB_INFO:
      case DATA_CMD_ST25TB_READ_BLOCK:
      case DATA_CMD_ST25TB_WRITE_BLOCK:
-@@ -129,7 +130,7 @@ uint16_t hf_reader_command(uint16_t command, uint16_t length, const uint8_t *dat
+@@ -129,7 +131,7 @@ uint16_t hf_reader_command(uint16_t command, uint16_t length, const uint8_t *dat
                  }
              }
          }
 -        else if (command == DATA_CMD_HF14B_SCAN) {
-+        else if (command == DATA_CMD_HF14B_SCAN || command == DATA_CMD_HF14B_CEPAS) {
++        else if (command == DATA_CMD_HF14B_SCAN || command == DATA_CMD_HF14B_CEPAS || command == DATA_CMD_HF14B_DEBUG) {
              status = nfcb_reader_command(command, data, output, size);
          } else {
              status = st25tb_reader_command(command, data, output, size);
@@ -271,10 +342,10 @@ index 5e8a3f8..5298f3e 100644
      unsigned total = etu_sample(12 + expected * 10 + 10);
      if (count < total)
 diff --git a/firmware/application/src/rfid/reader/hf/nfcb_reader.c b/firmware/application/src/rfid/reader/hf/nfcb_reader.c
-index 02554c4..f97e5e1 100644
+index 02554c4..abc1e62 100644
 --- a/firmware/application/src/rfid/reader/hf/nfcb_reader.c
 +++ b/firmware/application/src/rfid/reader/hf/nfcb_reader.c
-@@ -1,32 +1,302 @@
+@@ -1,32 +1,406 @@
 +/* SPDX-License-Identifier: GPL-3.0-only */
 +/* NFC-B reader: ISO14443B identification + CEPAS (Singapore EZ-Link / NETS)
 + *
@@ -328,6 +399,34 @@ index 02554c4..f97e5e1 100644
 +    return STATUS_HF_TAG_OK;
 +}
 +
++/* Combined ATTRIB + first I-block in a single radio timeslot.
++ * This avoids the FWT timeout between exchanges. */
++static uint16_t __attribute__((unused)) nfcb_attrib_and_iblock(const uint8_t *pupi,
++                                         const uint8_t *iblock, size_t iblock_len,
++                                         uint8_t *attrib_reply, size_t *attrib_recv,
++                                         uint8_t *iblock_reply, size_t *iblock_recv,
++                                         size_t iblock_expected) {
++    /* Build ATTRIB frame */
++    uint8_t attrib_frame[12]; /* ATTRIB: 1D + PUPI(4) + params(4) + CRC(2) */
++    attrib_frame[0] = NFCB_ATTRIB;
++    memcpy(&attrib_frame[1], pupi, 4);
++    attrib_frame[5] = 0x00;
++    attrib_frame[6] = CEPAS_FSDI  /* Param2: bit_rate=0 | FSDI */;
++    attrib_frame[7] = 0x01;
++    attrib_frame[8] = 0x00;
++
++    /* Send ATTRIB, decode response (3 bytes), then IMMEDIATELY send I-block */
++    uint16_t status = hf_radio_exchange(attrib_frame, 9, 3,
++                                         attrib_reply, 24, attrib_recv);
++    if (status != STATUS_HF_TAG_OK) return status;
++
++    /* NOW — send I-block immediately without returning to main loop.
++     * The radio is still open, field is on. Minimal delay. */
++    status = hf_radio_exchange(iblock, iblock_len, iblock_expected,
++                                iblock_reply, 70, iblock_recv);
++    return status;
++}
++
 +/* Send ATTRIB with FSDI to establish ISO 14443-4 connection.
 + * Returns the ATTRIB response byte in *mbli for debug. */
 +static uint16_t nfcb_attrib(const uint8_t *pupi, uint8_t *mbli_out) {
@@ -337,7 +436,7 @@ index 02554c4..f97e5e1 100644
 +        NFCB_ATTRIB,
 +        pupi[0], pupi[1], pupi[2], pupi[3],
 +        0x00,                     /* Param1: default timing */
-+        (CEPAS_FSDI << 4) | 0x00, /* Param2: FSDI | min baud */
++        CEPAS_FSDI  /* Param2: bit_rate=0 | FSDI */, /* Param2: FSDI | min baud */
 +        0x01,                     /* Param3: ISO14443-4 compliant */
 +        0x00                      /* Param4: CID=0 */
 +    };
@@ -558,11 +657,87 @@ index 02554c4..f97e5e1 100644
 +
 +/* ---- Command dispatch ---- */
 +
++/* Debug: REQB → ATTRIB → S(DESELECT) + REQB → ATTRIB → I-block
++ * Returns raw results for every step so we can see exactly what happens.
++ * Output: step_results[] where each step = status(2) + received(2) + data(up to 14) */
++static uint16_t nfcb_debug(uint8_t *output, uint16_t *size) {
++    uint8_t atqb[NFCB_ATQB_BYTES];
++    uint16_t status;
++    size_t pos = 0;
++
++    /* Step 1: REQB */
++    status = nfcb_reqb(atqb);
++    output[pos++] = 0x01;
++    output[pos++] = (uint8_t)(status >> 8);
++    output[pos++] = (uint8_t)(status & 0xFF);
++    if (status) { *size = pos; return STATUS_HF_TAG_OK; }
++    memcpy(&output[pos], atqb, 14); pos += 14;
++
++    /* Step 2: ATTRIB + I-block SELECT in single timeslot.
++     * Try every response size 3-30 with fresh REQB+ATTRIB each time. */
++    /* Try minimal I-block first (just PCB, no data) — expect R(NAK) = 3 bytes */
++    uint8_t iblock_min[1] = {0x02}; /* PCB only */
++    uint8_t iblock_full[10];
++    iblock_full[0] = 0x02;
++    static const uint8_t sel[] = {0x00,0xA4,0x00,0x00,0x02,0x40,0x00};
++    memcpy(&iblock_full[1], sel, 7);
++
++    uint8_t best_reply[70];
++    size_t best_recv = 0;
++    size_t winning_size = 0;
++
++    /* Test 1: Minimal I-block (1 byte) — response should be 3 bytes R-block */
++    status = nfcb_reqb(atqb);
++    if (status == 0) {
++        uint8_t att[9] = { NFCB_ATTRIB, atqb[1], atqb[2], atqb[3], atqb[4],
++                           0x00, 0x08, 0x01, 0x00 };
++        uint8_t ar[24], ir[70];
++        size_t an = 0, in2 = 0;
++        hf_radio_chain_exchange(att, 9, 3, iblock_min, 1, 3, ar, &an, ir, &in2);
++        if (in2 > 0) {
++            best_recv = in2;
++            winning_size = 3;
++            memcpy(best_reply, ir, in2);
++        }
++    }
++
++    /* Test 2: If minimal worked, try full SELECT with sizes 3-70 */
++    if (!best_recv) {
++        for (size_t try_sz = 3; try_sz <= 70 && !best_recv; try_sz++) {
++        status = nfcb_reqb(atqb);
++        if (status) continue;
++        uint8_t att[9] = { NFCB_ATTRIB, atqb[1], atqb[2], atqb[3], atqb[4],
++                           0x00, 0x08, 0x01, 0x00 };
++        uint8_t ar[24], ir[70];
++        size_t an = 0, in2 = 0;
++        hf_radio_chain_exchange(att, 9, 3, iblock_full, 8, try_sz, ar, &an, ir, &in2);
++        if (in2 > 0) {
++            best_recv = in2;
++            winning_size = try_sz;
++            memcpy(best_reply, ir, in2);
++        }
++    }
++    } /* end Test 2 */
++
++    output[pos++] = 0x06;
++    output[pos++] = (best_recv > 0) ? 0x00 : 0x00;
++    output[pos++] = (best_recv > 0) ? 0x00 : 0x01;
++    output[pos++] = (uint8_t)best_recv;
++    output[pos++] = (uint8_t)winning_size;
++    for (size_t i = 0; i < best_recv && i < 30 && pos < HF_READER_OUTPUT_BYTES; i++)
++        output[pos++] = best_reply[i];
++
++    *size = pos;
++    return STATUS_HF_TAG_OK;
++}
++
  uint16_t nfcb_reader_command(uint16_t command, const uint8_t *data,
          uint8_t *output, uint16_t *size) {
      (void)data;
 +    if (command == DATA_CMD_HF14B_CEPAS)
 +        return nfcb_cepas_read(output, size);
++    if (command == DATA_CMD_HF14B_DEBUG)
++        return nfcb_debug(output, size);
 +
      if (command != DATA_CMD_HF14B_SCAN) return STATUS_INVALID_CMD;
      uint8_t reply[HF_READER_FRAME_BYTES];
