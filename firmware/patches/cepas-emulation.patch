@@ -15,7 +15,7 @@ index 0a8fda1..22b9fd4 100644
  # Add standard libraries at the very end of the linker input, after all objects
  # that may need symbols provided by these libraries.
 diff --git a/firmware/application/src/app_cmd.c b/firmware/application/src/app_cmd.c
-index 3afa1e6..08a9caf 100644
+index 3afa1e6..c5ad941 100644
 --- a/firmware/application/src/app_cmd.c
 +++ b/firmware/application/src/app_cmd.c
 @@ -26,6 +26,7 @@
@@ -26,23 +26,38 @@ index 3afa1e6..08a9caf 100644
  #include "nfca_session.h"
  #include "desfire_reader.h"
  #include "nfc_desfire.h"
-@@ -284,6 +285,15 @@ static data_frame_tx_t *cmd_processor_set_long_press_threshold(uint16_t cmd, uin
+@@ -284,6 +285,30 @@ static data_frame_tx_t *cmd_processor_set_long_press_threshold(uint16_t cmd, uin
  
  #if defined(PROJECT_CHAMELEON_ULTRA)
  
-+/* Load ATQB data for ISO14443-B emulation */
++/* Load ATQB data for ISO14443-B emulation and persist to current slot */
 +static data_frame_tx_t *cmd_processor_hf14b_emu_set_atqb(uint16_t cmd, uint16_t status,
 +        uint16_t length, uint8_t *data) {
 +    (void)cmd; (void)status;
 +    if (length != 12 || !data) return data_frame_make(DATA_CMD_HF14B_EMU_SET_ATQB, STATUS_PAR_ERR, 0, NULL);
++
++    /* Set up emulation in RAM */
 +    st25tb_set_atqb(data);
++
++    /* Persist: create a CEPAS image in the ST25TB format and save to current slot */
++    uint8_t image[77];
++    memset(image, 0, sizeof(image));
++    image[5] = 0xCE; image[6] = 0xAB; image[7] = 0x14; /* CEPAS magic */
++    memcpy(&image[8], data, 12); /* ATQB at offset 8 */
++
++    /* Configure current slot as ST25TB and write the image */
++    uint8_t slot = tag_emulation_get_slot();
++    tag_emulation_change_type(slot, TAG_TYPE_ST25TB512_AT);
++    nfc_st25tb_set_image(image);
++    tag_emulation_save();
++
 +    return data_frame_make(DATA_CMD_HF14B_EMU_SET_ATQB, STATUS_SUCCESS, 0, NULL);
 +}
 +
  static data_frame_tx_t *cmd_processor_hf_reader(uint16_t cmd, uint16_t status,
          uint16_t length, uint8_t *data) {
      uint8_t output[HF_READER_OUTPUT_BYTES];
-@@ -3336,6 +3346,8 @@ static cmd_data_map_t m_data_cmd_map[] = {
+@@ -3336,6 +3361,8 @@ static cmd_data_map_t m_data_cmd_map[] = {
      {    DATA_CMD_HF15_GET_SYSTEM_INFO,         NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_HF15_READ_BLOCK,              NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_HF14B_SCAN,                   NULL,                        cmd_processor_hf_reader,                     NULL                   },
@@ -64,6 +79,41 @@ index cf89f61..6e07075 100644
  
  #define DATA_CMD_HF15_GET_IMAGE                 (4300)
  #define DATA_CMD_HF15_SET_IMAGE                 (4301)
+diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
+index 057fc72..8ab6277 100644
+--- a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
++++ b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
+@@ -55,9 +55,28 @@ static void watch_field(void) {
+ }
+ #endif
+ 
++/* CEPAS magic marker in ST25TB image: bytes 5-7 = CE AB 14 */
++#define CEPAS_MAGIC_0 0xCE
++#define CEPAS_MAGIC_1 0xAB
++#define CEPAS_MAGIC_2 0x14
++
++static bool is_cepas_image(const uint8_t *buf) {
++    return buf[5] == CEPAS_MAGIC_0 && buf[6] == CEPAS_MAGIC_1 && buf[7] == CEPAS_MAGIC_2;
++}
++
+ int nfc_st25tb_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
+-    if (type != TAG_TYPE_ST25TB512_AT || buffer->length < ST25TB_RECORD_SIZE || buffer->buffer[77] ||
+-        buffer->buffer[78] || buffer->buffer[79] || !st25tb_load(buffer->buffer)) {
++    if (type != TAG_TYPE_ST25TB512_AT || buffer->length < ST25TB_RECORD_SIZE) {
++        st25tb_unload();
++        return 0;
++    }
++    /* Check for CEPAS card stored in ST25TB slot */
++    if (is_cepas_image(buffer->buffer)) {
++        /* ATQB is stored in bytes 8-19 of the image */
++        st25tb_set_atqb(&buffer->buffer[8]);
++        return ST25TB_RECORD_SIZE;
++    }
++    if (buffer->buffer[77] || buffer->buffer[78] || buffer->buffer[79] ||
++        !st25tb_load(buffer->buffer)) {
+         st25tb_unload();
+         return 0;
+     }
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb_radio.c b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb_radio.c
 index 0732727..62d5e18 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb_radio.c
