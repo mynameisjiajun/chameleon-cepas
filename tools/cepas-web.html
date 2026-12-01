@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CEPAS Card Manager — Chameleon Ultra</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,system-ui,sans-serif;background:#0a0a0a;color:#e0e0e0;min-height:100vh;padding:20px;max-width:480px;margin:0 auto}
+h1{color:#00e5ff;font-size:1.4rem;margin-bottom:4px}
+.sub{color:#666;font-size:.8rem;margin-bottom:20px}
+.card{background:#1a1a1a;border-radius:12px;padding:16px;margin-bottom:12px;border:1px solid #222}
+.card h2{color:#b0bec5;font-size:.95rem;margin-bottom:10px}
+.btn{display:block;width:100%;padding:14px;border:none;border-radius:8px;font-size:1rem;font-weight:600;cursor:pointer;text-align:center;margin-top:8px;transition:background .2s}
+.btn-primary{background:#00e5ff;color:#000}.btn-primary:hover{background:#00b8d4}
+.btn-scan{background:#1b5e20;color:#fff}.btn-scan:hover{background:#2e7d32}
+.btn-emu{background:#e65100;color:#fff}.btn-emu:hover{background:#f57c00}
+.btn:disabled{background:#333!important;color:#666!important;cursor:wait}
+input{width:100%;padding:12px;background:#111;border:1px solid #333;border-radius:8px;color:#fff;font-family:monospace;font-size:1rem;margin-top:6px}
+input:focus{outline:none;border-color:#00e5ff}
+label{color:#888;font-size:.85rem}
+.status{padding:8px 12px;border-radius:6px;font-size:.85rem;margin-top:8px}
+.status.ok{background:#1b5e20;color:#a5d6a7}
+.status.err{background:#b71c1c;color:#ef9a9a}
+.status.info{background:#0d47a1;color:#90caf9}
+.log{background:#111;border-radius:8px;padding:10px;font-family:monospace;font-size:.75rem;color:#888;max-height:200px;overflow-y:auto;margin-top:8px;white-space:pre-wrap}
+.saved-cards{margin-top:8px}
+.saved-card{display:flex;justify-content:space-between;align-items:center;padding:8px;background:#111;border-radius:6px;margin-top:4px;cursor:pointer;border:1px solid #222}
+.saved-card:hover{border-color:#00e5ff}
+.saved-card .pupi{font-family:monospace;color:#00e5ff;font-weight:600}
+.saved-card .name{color:#888;font-size:.8rem}
+.saved-card .use-btn{background:#e65100;color:#fff;border:none;padding:4px 12px;border-radius:4px;font-size:.8rem;cursor:pointer}
+.connected{color:#00e676}.disconnected{color:#ff5252}
+</style>
+</head>
+<body>
+<h1>💳 CEPAS Card Manager</h1>
+<div class="sub">Chameleon Ultra — EZ-Link / NETS FlashPay</div>
+
+<!-- Connection -->
+<div class="card">
+  <h2>🔌 Connection</h2>
+  <div>Status: <span id="conn-status" class="disconnected">Not connected</span></div>
+  <button class="btn btn-primary" id="btn-connect" onclick="toggleConnect()">Connect Chameleon Ultra</button>
+</div>
+
+<!-- Scan -->
+<div class="card">
+  <h2>📡 Scan Card</h2>
+  <p style="color:#888;font-size:.85rem">Put EZ-Link card on the Chameleon antenna</p>
+  <button class="btn btn-scan" id="btn-scan" onclick="scanCard()" disabled>Scan NFC-B Card</button>
+  <div id="scan-result"></div>
+</div>
+
+<!-- Saved Cards -->
+<div class="card">
+  <h2>💾 Saved Cards</h2>
+  <div id="saved-cards" class="saved-cards"></div>
+  <div style="margin-top:8px">
+    <label>Add manually:</label>
+    <div style="display:flex;gap:6px;margin-top:4px">
+      <input id="manual-pupi" placeholder="PUPI hex (e.g. DC5984D9)" style="flex:1">
+      <input id="manual-name" placeholder="Name" style="width:120px">
+    </div>
+    <button class="btn btn-primary" onclick="saveManual()" style="margin-top:6px;padding:8px">Save Card</button>
+  </div>
+</div>
+
+<!-- Emulate -->
+<div class="card">
+  <h2>📶 Emulate</h2>
+  <div>Active: <span id="emu-status" style="color:#888">None</span></div>
+  <button class="btn btn-emu" id="btn-emu" onclick="emulateActive()" disabled>Start Emulation</button>
+</div>
+
+<!-- Log -->
+<div class="card">
+  <h2>📋 Log</h2>
+  <div class="log" id="log"></div>
+</div>
+
+<script>
+const CMD_CHANGE_MODE = 1001;
+const CMD_HF14B_CEPAS = 2315;
+const CMD_HF14B_EMU_SET_ATQB = 2316;
+const STATUS_SUCCESS = 0x68;
+
+let port, reader, writer, connected = false;
+let activePupi = null;
+let savedCards = JSON.parse(localStorage.getItem('cepas-cards') || '[]');
+
+function log(msg) {
+  const el = document.getElementById('log');
+  el.textContent += new Date().toLocaleTimeString() + ' ' + msg + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+
+function updateUI() {
+  document.getElementById('conn-status').textContent = connected ? 'Connected' : 'Not connected';
+  document.getElementById('conn-status').className = connected ? 'connected' : 'disconnected';
+  document.getElementById('btn-connect').textContent = connected ? 'Disconnect' : 'Connect Chameleon Ultra';
+  document.getElementById('btn-scan').disabled = !connected;
+  document.getElementById('btn-emu').disabled = !connected || !activePupi;
+  document.getElementById('emu-status').textContent = activePupi || 'None';
+  
+  const container = document.getElementById('saved-cards');
+  if (savedCards.length === 0) {
+    container.innerHTML = '<div style="color:#555;font-size:.85rem">No saved cards. Scan one or add manually.</div>';
+  } else {
+    container.innerHTML = savedCards.map((c, i) => `
+      <div class="saved-card" onclick="selectCard('${c.pupi}')">
+        <div><div class="pupi">${c.pupi}</div><div class="name">${c.name || 'Card ' + (i+1)}</div></div>
+        <button class="use-btn" onclick="event.stopPropagation();selectCard('${c.pupi}')">Use</button>
+      </div>
+    `).join('');
+  }
+}
+
+function selectCard(pupi) {
+  activePupi = pupi;
+  log('Selected card: ' + pupi);
+  updateUI();
+}
+
+function saveCard(pupi, name) {
+  if (!savedCards.find(c => c.pupi === pupi)) {
+    savedCards.push({ pupi, name: name || '', atqb: '50' + pupi + '1C000011778185' });
+    localStorage.setItem('cepas-cards', JSON.stringify(savedCards));
+  }
+  activePupi = pupi;
+  updateUI();
+}
+
+function saveManual() {
+  const pupi = document.getElementById('manual-pupi').value.trim().toUpperCase();
+  const name = document.getElementById('manual-name').value.trim();
+  if (pupi.length !== 8 || !/^[0-9A-F]+$/.test(pupi)) {
+    alert('PUPI must be 8 hex characters');
+    return;
+  }
+  saveCard(pupi, name);
+  document.getElementById('manual-pupi').value = '';
+  document.getElementById('manual-name').value = '';
+  log('Saved card: ' + pupi + (name ? ' (' + name + ')' : ''));
+}
+
+/* Serial protocol */
+function buildPacket(cmd, data = new Uint8Array()) {
+  const buf = new ArrayBuffer(9 + data.length);
+  const view = new DataView(buf);
+  const arr = new Uint8Array(buf);
+  arr[0] = 0x11; arr[1] = 0xEF; // SOF
+  view.setUint16(3, cmd, false);
+  view.setUint16(5, 0, false); // status placeholder
+  view.setUint16(7, data.length, false);
+  for (let i = 0; i < data.length; i++) arr[9 + i] = data[i];
+  // LRC
+  let lrc = 0;
+  for (let i = 3; i < arr.length; i++) lrc ^= arr[i];
+  arr[2] = lrc;
+  return arr;
+}
+
+async function sendCommand(cmd, data = new Uint8Array(), timeout = 10000) {
+  if (!writer || !reader) throw new Error('Not connected');
+  const pkt = buildPacket(cmd, data);
+  await writer.write(pkt);
+  
+  const buf = [];
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const { value, done } = await Promise.race([
+      reader.read(),
+      new Promise(r => setTimeout(() => r({ value: null, done: false }), 500))
+    ]);
+    if (value) {
+      buf.push(...value);
+      // Look for SOF and parse response
+      for (let i = 0; i < buf.length - 8; i++) {
+        if (buf[i] === 0x11 && buf[i+1] === 0xEF) {
+          const respCmd = (buf[i+3] << 8) | buf[i+4];
+          const respStatus = (buf[i+5] << 8) | buf[i+6];
+          const respLen = (buf[i+7] << 8) | buf[i+8];
+          if (buf.length >= i + 9 + respLen) {
+            const respData = new Uint8Array(buf.slice(i + 9, i + 9 + respLen));
+            return { cmd: respCmd, status: respStatus, data: respData };
+          }
+        }
+      }
+    }
+    if (done) break;
+  }
+  throw new Error('Timeout');
+}
+
+async function toggleConnect() {
+  if (connected) {
+    try { reader.cancel(); } catch(e) {}
+    try { port.close(); } catch(e) {}
+    connected = false;
+    log('Disconnected');
+    updateUI();
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    const textEncoder = new TextEncoderStream();
+    const textDecoder = new TextDecoderStream();
+    writer = port.writable.getWriter();
+    reader = port.readable.getReader();
+    connected = true;
+    log('Connected to Chameleon Ultra');
+    updateUI();
+  } catch(e) {
+    log('Connection failed: ' + e.message);
+  }
+}
+
+async function scanCard() {
+  if (!connected) return;
+  const btn = document.getElementById('btn-scan');
+  btn.disabled = true; btn.textContent = 'Scanning...';
+  const result = document.getElementById('scan-result');
+  
+  try {
+    // Switch to reader mode
+    log('Switching to reader mode...');
+    await sendCommand(CMD_CHANGE_MODE, new Uint8Array([1]));
+    await new Promise(r => setTimeout(r, 300));
+    
+    // Send CEPAS scan
+    log('Scanning for NFC-B card...');
+    const resp = await sendCommand(CMD_HF14B_CEPAS, new Uint8Array(), 15000);
+    
+    if (resp.status === 0 && resp.data.length >= 14) {
+      const pupi = Array.from(resp.data.slice(1, 5)).map(b => b.toString(16).padStart(2,'0')).join('').toUpperCase();
+      log('Card found! PUPI: ' + pupi);
+      result.innerHTML = `<div class="status ok">Card detected: PUPI <strong>${pupi}</strong>
+        <br><button class="btn btn-primary" style="margin-top:8px;padding:8px" 
+          onclick="saveCard('${pupi}','EZ-Link')">Save & Select</button></div>`;
+    } else {
+      log('No card found (status 0x' + resp.status.toString(16));
+      result.innerHTML = '<div class="status err">No card found — hold card to antenna and try again</div>';
+    }
+    
+    // Switch back to emulator
+    await sendCommand(CMD_CHANGE_MODE, new Uint8Array([0]));
+  } catch(e) {
+    log('Scan error: ' + e.message);
+    result.innerHTML = '<div class="status err">' + e.message + '</div>';
+  }
+  btn.disabled = false; btn.textContent = 'Scan NFC-B Card';
+}
+
+async function emulateActive() {
+  if (!connected || !activePupi) return;
+  const btn = document.getElementById('btn-emu');
+  btn.disabled = true; btn.textContent = 'Loading...';
+  
+  try {
+    // Build ATQB: 50 + PUPI + 1C000011 + 778185
+    const atqb = new Uint8Array(12);
+    atqb[0] = 0x50;
+    for (let i = 0; i < 4; i++) atqb[1+i] = parseInt(activePupi.substr(i*2, 2), 16);
+    const tail = [0x1C, 0x00, 0x00, 0x11, 0x77, 0x81, 0x85];
+    for (let i = 0; i < 7; i++) atqb[5+i] = tail[i];
+    
+    log('Loading ATQB: ' + Array.from(atqb).map(b=>b.toString(16).padStart(2,'0')).join('').toUpperCase());
+    const resp = await sendCommand(CMD_HF14B_EMU_SET_ATQB, atqb);
+    
+    if (resp.status === STATUS_SUCCESS) {
+      // Ensure emulator mode
+      await sendCommand(CMD_CHANGE_MODE, new Uint8Array([0]));
+      log('✅ Emulation active! PUPI: ' + activePupi);
+      document.getElementById('emu-status').innerHTML = '<span style="color:#00e676">' + activePupi + ' (ACTIVE)</span>';
+    } else {
+      log('Failed: status 0x' + resp.status.toString(16));
+    }
+  } catch(e) {
+    log('Emulation error: ' + e.message);
+  }
+  btn.disabled = false; btn.textContent = 'Start Emulation';
+}
+
+updateUI();
+</script>
+</body>
+</html>
