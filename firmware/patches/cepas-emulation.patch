@@ -80,7 +80,7 @@ index cf89f61..6e07075 100644
  #define DATA_CMD_HF15_GET_IMAGE                 (4300)
  #define DATA_CMD_HF15_SET_IMAGE                 (4301)
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
-index 057fc72..8ab6277 100644
+index 057fc72..3c95eec 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
 +++ b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
 @@ -55,9 +55,28 @@ static void watch_field(void) {
@@ -114,6 +114,40 @@ index 057fc72..8ab6277 100644
          st25tb_unload();
          return 0;
      }
+@@ -65,7 +84,15 @@ int nfc_st25tb_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer)
+ }
+ 
+ int nfc_st25tb_data_savecb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
+-    if (type != TAG_TYPE_ST25TB512_AT || buffer->length < ST25TB_RECORD_SIZE || !st25tb_save(buffer->buffer)) {
++    if (type != TAG_TYPE_ST25TB512_AT || buffer->length < ST25TB_RECORD_SIZE) {
++        return 0;
++    }
++    /* Accept CEPAS images (magic marker) without ST25TB validation */
++    if (is_cepas_image(buffer->buffer)) {
++        memset(buffer->buffer + ST25TB_IMAGE_SIZE, 0, ST25TB_RECORD_SIZE - ST25TB_IMAGE_SIZE);
++        return ST25TB_RECORD_SIZE;
++    }
++    if (!st25tb_save(buffer->buffer)) {
+         return 0;
+     }
+     memset(buffer->buffer + ST25TB_IMAGE_SIZE, 0, ST25TB_RECORD_SIZE - ST25TB_IMAGE_SIZE);
+@@ -89,9 +116,15 @@ bool nfc_st25tb_set_image(const uint8_t data[ST25TB_IMAGE_SIZE]) {
+     uint8_t slot = tag_emulation_get_slot();
+     tag_slot_specific_type_t types;
+     tag_emulation_get_specific_types_by_slot(slot, &types);
+-    if (types.tag_hf != TAG_TYPE_ST25TB512_AT || !data || data[5] != 0x33 || data[6] != 0x02 || data[7] != 0xd0) {
++    if (types.tag_hf != TAG_TYPE_ST25TB512_AT || !data) {
+         return false;
+     }
++    /* Accept both ST25TB and CEPAS images */
++    if (data[5] != 0x33 || data[6] != 0x02 || data[7] != 0xd0) {
++        if (!is_cepas_image(data)) {
++            return false;
++        }
++    }
+ 
+     tag_data_buffer_t *buffer = get_buffer_by_tag_type(types.tag_hf);
+     if (!buffer || buffer->length < ST25TB_RECORD_SIZE) {
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb_radio.c b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb_radio.c
 index 0732727..62d5e18 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb_radio.c
@@ -660,7 +694,7 @@ index ec55afd..f0c6035 100644
  
  static const repair_entry_t repair_entries[] = {
 diff --git a/software/web/src/documents/hf-image.mjs b/software/web/src/documents/hf-image.mjs
-index 9fb9fcb..1a641e4 100644
+index 9fb9fcb..a0e5dc7 100644
 --- a/software/web/src/documents/hf-image.mjs
 +++ b/software/web/src/documents/hf-image.mjs
 @@ -50,7 +50,21 @@ export function hfDocument(card) {
@@ -679,18 +713,57 @@ index 9fb9fcb..1a641e4 100644
 +      card: { ...card, uid: [0,0,0,0,0,0xCE,0xAB,0x14], blocks: 16, block_size: 4,
 +              chip_id: 0, system: [0,0,0,0] },
 +      geometry: { name: `CEPAS-${hex(card.pupi)}`, blocks: 0 },
-+      memory: Array(16).fill([0,0,0,0]),
-+      locks: Array(16).fill(null),
++      memory: [],
++      locks: [],
 +      warnings: [`CEPAS card · PUPI: ${hex(card.pupi)} · Use Send to → Slot to emulate`]
 +    };
    } else if (card.protocol === 'nfc_v') {
      type = { SLIX: 1501, 'SLIX-L': 1500 }[name];
    }
 diff --git a/software/web/src/documents/slot-image.mjs b/software/web/src/documents/slot-image.mjs
-index 3dd1e22..86fc828 100644
+index 3dd1e22..ba08f4e 100644
 --- a/software/web/src/documents/slot-image.mjs
 +++ b/software/web/src/documents/slot-image.mjs
-@@ -231,6 +231,20 @@ export function encodeSlotImage(document) {
+@@ -107,6 +107,38 @@ export function decodeSlotImage(bytes, name = 'Tag') {
+       return decodeNfcvSlot(Array.from(bytes.slice(5)), type, name);
+     }
+ 
++    /* CEPAS card stored as ST25TB slot: magic marker CE AB 14 at image bytes 5-7 */
++    if (
++      bytes.length === 82 &&
++      read16(bytes.slice(1, 3)) === 2000 &&
++      read16(bytes.slice(3, 5)) === 77 &&
++      bytes[10] === 0xCE && bytes[11] === 0xAB && bytes[12] === 0x14
++    ) {
++      /* ATQB at image bytes 8-19 → slot bytes 13-24 */
++      const atqb = Array.from(bytes.slice(13, 25));
++      const pupi = atqb.slice(1, 5);
++      const application = atqb.slice(5, 9);
++      const protocol_info = atqb.slice(9, 12);
++      const pupiHex = pupi.map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
++      return {
++        name: name || `CEPAS-${pupiHex}`,
++        type: 2000,
++        kind: 'st25tb',
++        unitBytes: 4,
++        card: {
++          protocol: 'nfc_b',
++          pupi, application, protocol_info,
++          uid: [0,0,0,0,0,0xCE,0xAB,0x14],
++          blocks: 16, block_size: 4,
++          chip_id: 0, system: [0,0,0,0]
++        },
++        geometry: { name: `CEPAS-${pupiHex}`, blocks: 0 },
++        memory: [],
++        locks: [],
++        warnings: [`CEPAS card · PUPI: ${pupiHex}`]
++      };
++    }
++
+     if (
+       bytes.length !== 82 ||
+       read16(bytes.slice(1, 3)) !== 2000 ||
+@@ -231,6 +263,20 @@ export function encodeSlotImage(document) {
  
    if (document.kind === 'st25tb') {
      const { card, memory } = document;
