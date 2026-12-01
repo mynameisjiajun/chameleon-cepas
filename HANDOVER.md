@@ -58,6 +58,23 @@ Disproven: the IQ dump shows there is no response signal at all. Don't re-chase 
 - Firmware-only rebuilds: `build.sh` errors at the final `web_update.py --publish` step — ignore
   it, `objects/chameleon-unleashed-app.zip` is already built before that line.
 
+## Known limitation: CEPAS scans over USB, not BLE
+NFC-B/CEPAS reading needs a ~8 ms uninterrupted SDR IQ capture. `hf_radio.c` requests the radio
+timeslot with priority `!g_is_ble_connected`: HIGH when Bluetooth is idle (USB), NORMAL when a BLE
+link is up (so the NFC capture won't starve BLE). With BLE connected, its connection events preempt
+the radio mid-capture and the decode fails — so CEPAS scans work over USB but not over Bluetooth.
+Single-radio (nRF52) contention, by design, not a bug. Short Type-A reads survive BLE (they fit
+between events); long SDR captures (CEPAS/NFC-B, NFC-V) don't. Workaround: scan over USB, then
+emulate standalone (no app needed). Partial mitigations if BLE scanning is truly required: request a
+long BLE connection interval during the scan and/or retry — better odds, never as good as USB.
+
+## Known limitation: web app core module must ship with the fork
+The web UI loads its Rust/WASM core (`nfc_wasm.wasm`) by content hash. This fork's build produces a
+different hash than SecLabz publishes, so the default CDN fallback 404s ("Core module unavailable").
+Fixed by vendoring `docs/core/<hash>/nfc_wasm.wasm` and adding `<meta name="chameleon-resources"
+content="./">` so it loads from our own GitHub Pages. Re-vendor after any web rebuild that changes
+the hash (see `.cache/web/cdn/core/` in the build tree). Hardnested tables (~8.5 MB) remain CDN-only.
+
 ## GitHub Repos Referenced
 | Repo | What it has |
 |---|---|
