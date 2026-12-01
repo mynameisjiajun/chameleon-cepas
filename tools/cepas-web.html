@@ -144,21 +144,29 @@ function saveManual() {
   log('Saved card: ' + pupi + (name ? ' (' + name + ')' : ''));
 }
 
-/* Serial protocol */
+/* Serial protocol — Chameleon Ultra frame format:
+ * SOF(1) LRC1(1) CMD(2) STATUS(2) LEN(2) LRC2(1) DATA(n) LRC3(1)
+ * LRC = (0x100 - sum_of_bytes) & 0xFF */
+function lrc(bytes) {
+  let sum = 0;
+  for (const b of bytes) sum = (sum + b) & 0xFF;
+  return (0x100 - sum) & 0xFF;
+}
+
 function buildPacket(cmd, data = new Uint8Array()) {
-  const buf = new ArrayBuffer(9 + data.length);
-  const view = new DataView(buf);
-  const arr = new Uint8Array(buf);
-  arr[0] = 0x11; arr[1] = 0xEF; // SOF
-  view.setUint16(3, cmd, false);
-  view.setUint16(5, 0, false); // status placeholder
-  view.setUint16(7, data.length, false);
-  for (let i = 0; i < data.length; i++) arr[9 + i] = data[i];
-  // LRC
-  let lrc = 0;
-  for (let i = 3; i < arr.length; i++) lrc ^= arr[i];
-  arr[2] = lrc;
-  return arr;
+  const len = data.length;
+  const buf = new Uint8Array(10 + len);
+  buf[0] = 0x11; // SOF
+  buf[1] = lrc(buf.slice(0, 1)); // LRC1 = lrc([0x11]) = 0xEF
+  buf[2] = (cmd >> 8) & 0xFF; // CMD high
+  buf[3] = cmd & 0xFF;         // CMD low
+  buf[4] = 0; buf[5] = 0;      // STATUS = 0
+  buf[6] = (len >> 8) & 0xFF;  // LEN high
+  buf[7] = len & 0xFF;          // LEN low
+  buf[8] = lrc(buf.slice(0, 8)); // LRC2
+  for (let i = 0; i < len; i++) buf[9 + i] = data[i];
+  buf[9 + len] = lrc(buf.slice(0, 9 + len)); // LRC3
+  return buf;
 }
 
 async function sendCommand(cmd, data = new Uint8Array(), timeout = 10000) {
@@ -175,22 +183,27 @@ async function sendCommand(cmd, data = new Uint8Array(), timeout = 10000) {
     ]);
     if (value) {
       buf.push(...value);
-      // Look for SOF and parse response
-      for (let i = 0; i < buf.length - 8; i++) {
-        if (buf[i] === 0x11 && buf[i+1] === 0xEF) {
-          const respCmd = (buf[i+3] << 8) | buf[i+4];
-          const respStatus = (buf[i+5] << 8) | buf[i+6];
-          const respLen = (buf[i+7] << 8) | buf[i+8];
-          if (buf.length >= i + 9 + respLen) {
-            const respData = new Uint8Array(buf.slice(i + 9, i + 9 + respLen));
-            return { cmd: respCmd, status: respStatus, data: respData };
-          }
+      // Parse: look for SOF (0x11) followed by valid LRC1
+      for (let i = 0; i < buf.length - 9; i++) {
+        if (buf[i] !== 0x11) continue;
+        if (buf[i+1] !== lrc([0x11])) continue;
+        // Check we have enough bytes for header
+        const respCmd = (buf[i+2] << 8) | buf[i+3];
+        const respStatus = (buf[i+4] << 8) | buf[i+5];
+        const respLen = (buf[i+6] << 8) | buf[i+7];
+        const totalLen = 10 + respLen;
+        if (buf.length >= i + totalLen) {
+          // Verify LRC2
+          const hdr = buf.slice(i, i + 8);
+          if (buf[i+8] !== lrc(hdr)) continue;
+          const respData = new Uint8Array(buf.slice(i + 9, i + 9 + respLen));
+          return { cmd: respCmd, status: respStatus, data: respData };
         }
       }
     }
     if (done) break;
   }
-  throw new Error('Timeout');
+  throw new Error('Timeout — make sure card is on antenna');
 }
 
 async function toggleConnect() {
