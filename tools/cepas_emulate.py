@@ -13,11 +13,19 @@ Usage:
     # Or use the full ATQB hex:
     python3 cepas_emulate.py emulate --atqb 50DC5984D91C000011778185
 """
-import sys, glob, struct
+import sys, os, glob, struct
 
-sys.path.insert(0, '/tmp/ChameleonUltra/software/script')
+# Locate the ChameleonUltra Python CLI (vendored in tools/_chameleon; no /tmp).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from chameleon_path import add_cli_to_path
+add_cli_to_path()
 from chameleon_com import ChameleonCom
 from chameleon_cmd import ChameleonCMD
+
+# Default AppData+ProtInfo tail (7 bytes) used only for the PUPI-only shortcut.
+# These are EZ-Link-ish values; for a different card, scan it and emulate with
+# the full --atqb instead (the trailing bytes vary per card).
+DEFAULT_ATQB_TAIL = '1C000011778185'
 
 DATA_CMD_HF14B_CEPAS = 2315
 DATA_CMD_HF14B_EMU_SET_ATQB = 2316
@@ -57,7 +65,9 @@ def scan():
     print(f"  PUPI:        {pupi.hex().upper()}")
     print(f"  Application: {app_data.hex().upper()}")
     print(f"  Protocol:    {proto.hex().upper()}")
-    print(f"\nTo emulate this card:")
+    print(f"\nTo emulate this card (exact — uses this card's full ATQB):")
+    print(f"  python3 cepas_emulate.py emulate --atqb {atqb[:12].hex().upper()}")
+    print(f"Or the PUPI-only shortcut (EZ-Link defaults for AppData/ProtInfo):")
     print(f"  python3 cepas_emulate.py emulate {pupi.hex().upper()}")
     
     cmd.set_device_reader_mode(False)
@@ -66,19 +76,30 @@ def scan():
 def emulate(pupi_hex=None, atqb_hex=None):
     """Load ATQB and start emulation"""
     if atqb_hex:
-        atqb = bytes.fromhex(atqb_hex)
+        try:
+            atqb = bytes.fromhex(atqb_hex)
+        except ValueError:
+            print(f"Invalid ATQB: {atqb_hex!r} is not valid hex")
+            sys.exit(1)
         if len(atqb) != 12:
-            print(f"ATQB must be 12 bytes, got {len(atqb)}")
+            print(f"ATQB must be 12 bytes (24 hex chars), got {len(atqb)}")
             sys.exit(1)
     elif pupi_hex:
-        pupi = bytes.fromhex(pupi_hex)
-        if len(pupi) != 4:
-            print(f"PUPI must be 4 bytes, got {len(pupi)}")
+        try:
+            pupi = bytes.fromhex(pupi_hex)
+        except ValueError:
+            print(f"Invalid PUPI: {pupi_hex!r} is not valid hex")
             sys.exit(1)
-        # Build ATQB: 0x50 + PUPI + default AppData + default Protocol
-        atqb = bytes([0x50]) + pupi + bytes.fromhex('1C000011778185')
-        # Pad to 12 bytes
-        atqb = atqb[:12]
+        if len(pupi) != 4:
+            print(f"PUPI must be 4 bytes (8 hex chars), got {len(pupi)}")
+            sys.exit(1)
+        # PUPI-only shortcut: real card's AppData/ProtInfo are unknown, so use the
+        # defaults. Correct for EZ-Link-like cards; for anything else, scan the
+        # card and pass the full --atqb (those 7 trailing bytes vary per card).
+        atqb = (bytes([0x50]) + pupi + bytes.fromhex(DEFAULT_ATQB_TAIL))[:12]
+        print(f"Note: PUPI-only mode uses default AppData/ProtInfo "
+              f"({DEFAULT_ATQB_TAIL[:8]}/{DEFAULT_ATQB_TAIL[8:]}).")
+        print(f"      For a non-EZ-Link card, scan it and use --atqb <full ATQB>.")
     else:
         print("Provide PUPI or --atqb")
         sys.exit(1)

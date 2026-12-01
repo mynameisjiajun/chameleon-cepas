@@ -5,8 +5,10 @@ and parses the response (ATQB + purse + history).
 """
 import sys, os, struct, time
 
-# Add ChameleonUltra Python CLI to path
-sys.path.insert(0, '/tmp/ChameleonUltra/software/script')
+# Locate the ChameleonUltra Python CLI (vendored in tools/_chameleon; no /tmp).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from chameleon_path import add_cli_to_path
+add_cli_to_path()
 from chameleon_com import ChameleonCom, Response
 from chameleon_enum import Command, Status
 
