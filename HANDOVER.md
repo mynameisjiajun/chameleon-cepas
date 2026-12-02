@@ -216,3 +216,22 @@ NEXT SESSION (small fix):
    hf_radio_open/close around each), or do one REQB+ATTRIB and sweep only the I-block capture delay.
 3. Then read the populated table: a peak jump at some delay = card answers late → wire that delay
    into `nfcb_cepas_read`'s I-block exchange via `rc522_raw_set_capture_delay` → read the purse.
+
+## FWT sweep — ROOT CAUSE of the blank rows (2026-12-02 update 2)
+Added a per-row status byte to the sweep. Result:
+`delay 0: REQB OK, peak 6` then `delay 3,6,9,12,14: REQB FAIL`.
+=> **`hf_radio_chain_exchange` leaves the RC522 "not ready", so the NEXT `nfcb_reqb`
+(hf_radio_exchange) fails.** The card was never the problem; the sweep LOOP kills the radio
+after one chain. (So we still haven't seen past 8 ms — delay-0 peak is just noise.)
+
+DO NOT: call `hf_radio_open()` inside `nfcb_debug` to re-arm — nfcb_debug already runs inside
+hf_reader_command's open/close, so a second open **double-opens and RESETS the device** (tested,
+it crashed; recovered by reflashing main's production build).
+
+CORRECT NEXT STEP (don't loop): drop the multi-delay loop. Do ONE REQB+ATTRIB+I-block per DEBUG
+call with a single delay, and pass the delay as the command's data byte (nfcb_reader_command already
+receives `data`; thread it into nfcb_debug). Then sweep delays FROM THE HOST (one 2317 call per
+delay), so each runs in a fresh hf_reader_command open/close — no radio re-arm needed in firmware.
+Host: loop delays 0,4,8,12,16,20,24,32,40 calling 2317 with [delay] each, print peak. A peak jump
+= card answers late. Device is currently on PRODUCTION firmware (no sweep); rebuild the sweep from
+branch diag/fwt-sweep and add the data-byte delay param.
