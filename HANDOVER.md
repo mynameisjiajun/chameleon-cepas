@@ -250,3 +250,37 @@ Looking later needs a real rework (e.g. capture ACROSS timeslots, or a lower-sam
 that fits FWT ~77 ms in the 8192-byte buffer, or arm the DMA to start after a hardware timer) — not a
 quick patch. Effort is high, payoff uncertain. Device always recovers by reflashing main's build.
 REALISTIC PATH for reading CEPAS: PN532 (T-Embed) / Proxmark3, where Type-B + ISO-DEP is native.
+
+## NEXT TASK (approved): add EASY-WIN LF 125 kHz protocols (Flipper parity)
+GOAL: bring the LF library up to date vs Flipper Zero. Add ONLY easy, self-contained protocols.
+SKIP anything needing new modulation/demod or heavy code — "up-to-date library, not everything."
+Chameleon is screenless → focus on scan (read) + T55xx-write + emulation where the existing LF
+driver already supports the modulation.
+
+BASELINE LF support already in firmware (tag_base_type.h / data_cmd.h / rfid/reader/lf + rfid/nfctag/lf):
+- EM410x (ASK/Manchester), HID Prox (FSK), Viking (ASK), IDTECK, IOProx, Jablotron, PAC.
+- T55xx read/write present; LF sniff present.
+- LF reader framework: firmware/application/src/rfid/reader/lf/ (lf_reader_main.c, protocols/, lf_*_data.c).
+
+CANDIDATES (user list + any Flipper has): Indala, AWID, Paradox, Keri, Nexwatch, FDX-B, Gallagher,
+Pyramid, Presco, Securakey.
+DECISION RULE: implement a protocol ONLY if its modulation is ALREADY demodulated by the LF driver
+(ASK/Manchester like EM410x, or FSK like HID). SKIP PSK-only (Indala, Keri, Nexwatch) unless a PSK
+demod already exists. Prefer porting from a reference over writing demod from scratch.
+
+EASIEST WIN FIRST: **Pyramid** — official RfidResearchGroup/ChameleonUltra ALREADY has it
+(scan_pyramid in rfid/reader/lf/lf_reader_main.c + protocols/pyramid.* + lf_pyramid_data.c, cmd
+DATA_CMD_PYRAMID_SCAN=3021). Port those files + register the command/processor (app_cmd.c,
+hf_reader/lf dispatch). This was already gap-analyzed earlier in the session.
+
+PER-PROTOCOL STEPS:
+1. Confirm modulation (ASK/FSK/PSK) and that the LF driver already demods it; if not → SKIP.
+2. Port decoder from official ChameleonUltra (/tmp/ChameleonUltra, may need re-clone) or Flipper
+   (github flipperdevices/flipperzero-firmware, lib/lfrfid/protocols/*.c = the protocol set).
+3. Register: data_cmd.h (cmd id), app_cmd.c (map + cmd_processor), reader/lf dispatch, tag_base_type.h
+   (only if adding an emulation type), and the python CLI enum if needed.
+4. Build (docker cu-build), flash (~/Downloads/ChameleonUnleashed/chameleon), test with a real card.
+
+CONSTRAINTS: RAM is at the ceiling — avoid new static/.bss buffers (compute into existing buffers;
+earlier a 64-byte static overflowed the link). Keep changes additive; don't touch the CEPAS/clone paths.
+WORKFLOW REF: build/flash/recover procedures are documented above in this file.
