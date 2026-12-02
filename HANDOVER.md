@@ -235,3 +235,18 @@ delay), so each runs in a fresh hf_reader_command open/close — no radio re-arm
 Host: loop delays 0,4,8,12,16,20,24,32,40 calling 2317 with [delay] each, print peak. A peak jump
 = card answers late. Device is currently on PRODUCTION firmware (no sweep); rebuild the sweep from
 branch diag/fwt-sweep and add the data-byte delay param.
+
+## FWT sweep — session 2 verdict (2026-12-02): looking past 8 ms destabilizes the SDR
+Tried 3 ways to capture the I-block window LATER than the default ~8 ms. ALL destabilized the device:
+1. Manual rc522_raw_send + rc522_raw_capture in a loop -> only delay-0 row; chain leaves RC522 not-ready.
+2. hf_radio_open() to re-arm per iteration -> double-open, DEVICE RESET.
+3. delay_us() inside chain_window (runs in the rf_timeslot RF callback) before sample_dma -> DEVICE RESET
+   on the first delay>0 call. (delay 0 is fine; any nonzero in-timeslot delay crashes it.)
+CONFIRMED by data: at delay 0, no response in the first 8 ms (peak ~ noise). We STILL have not seen
+past 8 ms because every "look later" method fights the SoftDevice RF-timeslot/DMA timing.
+
+IMPLICATION: the capture path is built around ONE immediate post-TX DMA inside a single timeslot.
+Looking later needs a real rework (e.g. capture ACROSS timeslots, or a lower-sample-rate long capture
+that fits FWT ~77 ms in the 8192-byte buffer, or arm the DMA to start after a hardware timer) — not a
+quick patch. Effort is high, payoff uncertain. Device always recovers by reflashing main's build.
+REALISTIC PATH for reading CEPAS: PN532 (T-Embed) / Proxmark3, where Type-B + ISO-DEP is native.
