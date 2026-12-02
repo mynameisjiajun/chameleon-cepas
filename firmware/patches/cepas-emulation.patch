@@ -68,7 +68,7 @@ index 3afa1e6..4d0440d 100644
      {    DATA_CMD_ST25TB_READ_BLOCK,            NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_DUMP,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
 diff --git a/firmware/application/src/app_main.c b/firmware/application/src/app_main.c
-index cb83833..33cf1fe 100644
+index cb83833..21bde65 100644
 --- a/firmware/application/src/app_main.c
 +++ b/firmware/application/src/app_main.c
 @@ -47,6 +47,13 @@ NRF_LOG_MODULE_REGISTER();
@@ -119,7 +119,7 @@ index cb83833..33cf1fe 100644
      }
  
      pcd_14a_reader_antenna_on();
-@@ -827,10 +837,73 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+@@ -827,10 +837,87 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
          fds_slot_record_map_t map_info;
          get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_HF, &map_info);
          fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
@@ -183,6 +183,20 @@ index cb83833..33cf1fe 100644
 +}
 +#endif
 +
++/* "Cloning..." cue: a white dot sweeping across the LED row, like the USB-open
++ * animation, so you can see the clone is working before the green/red result. */
++static void clone_working_anim(void) {
++    uint32_t *leds = hw_get_led_array();
++    set_slot_light_color(RGB_WHITE);
++    for (int pass = 0; pass < 2; pass++) {
++        for (int i = 0; i < RGB_LIST_NUM; i++) {
++            nrf_gpio_pin_set(leds[i]);
++            bsp_delay_ms(45);
++            nrf_gpio_pin_clear(leds[i]);
++        }
++    }
++}
++
 +/* Unmistakable offline-clone result: 3 clear flashes of ALL LEDs so you always
 + * know the outcome. Green = a card was cloned into a slot; red = nothing read. */
 +static void clone_feedback(bool ok) {
@@ -196,9 +210,11 @@ index cb83833..33cf1fe 100644
      }
  }
  
-@@ -851,7 +924,10 @@ static void btn_fn_copy_ic_uid(void) {
+@@ -850,8 +937,12 @@ static void btn_fn_copy_ic_uid(void) {
+         NRF_LOG_INFO("Start reader mode to offline copy.")
      }
  
++    clone_working_anim();   // white sweep = "cloning..." (before the green/red result)
      btn_fn_copy_lf(slot_now, tag_types.tag_lf);
 -    btn_fn_copy_hf(slot_now, tag_types.tag_hf);
 +    // Try Type A first; if no Type-A card was copied, fall back to Type B (CEPAS).
