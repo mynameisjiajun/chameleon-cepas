@@ -67,6 +67,147 @@ index 3afa1e6..4d0440d 100644
      {    DATA_CMD_ST25TB_INFO,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_READ_BLOCK,            NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_DUMP,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
+diff --git a/firmware/application/src/app_main.c b/firmware/application/src/app_main.c
+index cb83833..33cf1fe 100644
+--- a/firmware/application/src/app_main.c
++++ b/firmware/application/src/app_main.c
+@@ -47,6 +47,13 @@ NRF_LOG_MODULE_REGISTER();
+ #include "syssleep.h"
+ #include "tag_emulation.h"
+ #include "usb_main.h"
++#if defined(PROJECT_CHAMELEON_ULTRA)
++/* For the offline CLONE button's Type-B (CEPAS) fallback. */
++#include "data_cmd.h"
++#include "hf_reader.h"
++#include "hf_radio.h"
++#include "st25tb/model.h"
++#endif
+ #include "services/control.h"
+ #include "net/web_tearoff.h"
+ #include "net/update_api.h"
+@@ -757,11 +764,14 @@ static void btn_fn_copy_lf(uint8_t slot, tag_specific_type_t type) {
+     }
+ }
+ 
+-static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
++/* Returns true only if a Type-A card was actually read and copied into the slot.
++ * On any miss it returns false (LED left to the caller) so CLONE can fall back
++ * to a Type-B / CEPAS read. */
++static bool btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+     tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
+     if (buffer == NULL) {
+         // empty HF slot, nothing to do
+-        return;
++        return false;
+     }
+ 
+     uint8_t status = 0;
+@@ -790,13 +800,13 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+             break;
+         }
+         default:
+-            NRF_LOG_ERROR("Unsupported HF tag type")
+-            offline_status_error();
++            // Not a Type-A slot (e.g. ST25TB/CEPAS) — let the caller try Type B.
++            NRF_LOG_ERROR("Unsupported HF tag type for Type-A clone")
+             break;
+     }
+ 
+     if (antres == NULL) {
+-        return;
++        return false;
+     }
+ 
+     pcd_14a_reader_antenna_on();
+@@ -827,10 +837,73 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+         fds_slot_record_map_t map_info;
+         get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_HF, &map_info);
+         fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
+-        offline_status_ok();
++        return true;   // caller shows feedback
+     } else {
+-        NRF_LOG_INFO("No HF tag found");
+-        offline_status_error();
++        NRF_LOG_INFO("No Type-A HF tag found");
++        return false;
++    }
++}
++
++#if defined(PROJECT_CHAMELEON_ULTRA)
++/* Find the first empty slot (both HF and LF undefined). Returns TAG_MAX_SLOT_NUM
++ * if every slot is in use. */
++static uint8_t find_empty_slot(void) {
++    for (uint8_t s = 0; s < TAG_MAX_SLOT_NUM; s++) {
++        tag_slot_specific_type_t t;
++        tag_emulation_get_specific_types_by_slot(s, &t);
++        if (t.tag_hf == TAG_TYPE_UNDEFINED && t.tag_lf == TAG_TYPE_UNDEFINED)
++            return s;
++    }
++    return TAG_MAX_SLOT_NUM;
++}
++
++/* Type-B / CEPAS fallback for the offline CLONE button: read the card's ATQB over
++ * NFC-B (SDR) and save it to the FIRST EMPTY slot as a CEPAS (ST25TB magic) image,
++ * then make that slot active so it emulates the new card (no overwrite of the
++ * current slot). Falls back to the current slot only if every slot is full.
++ * ATQB/PUPI level only (same limit as all CEPAS emulation). Caller must already be
++ * in reader mode. Returns true on success. */
++static bool btn_fn_copy_cepas(uint8_t cur_slot) {
++    uint8_t out[32];
++    uint16_t size = 0;
++    if (!hf_radio_open(false)) return false;  // false = NFC-B (not vicinity/NFC-V)
++    uint16_t st = nfcb_reader_command(DATA_CMD_HF14B_SCAN, NULL, out, &size);
++    hf_radio_close();
++    if (!(st == STATUS_HF_TAG_OK && size >= 14 && out[0] == 0x50)) {
++        NRF_LOG_INFO("No Type-B/CEPAS tag found");
++        return false;
++    }
++
++    uint8_t target = find_empty_slot();
++    if (target >= TAG_MAX_SLOT_NUM) target = cur_slot;  // all full: reuse current
++
++    /* Point at the target slot, type it CEPAS/ST25TB, enable HF, write the image,
++     * and persist — mirrors the proven EMU_SET_ATQB path but on the chosen slot. */
++    tag_emulation_set_slot(target);
++    tag_emulation_change_type(target, TAG_TYPE_ST25TB512_AT);
++    tag_emulation_slot_set_enable(target, TAG_SENSE_HF, true);
++    st25tb_set_atqb(out);                     // first 12 bytes = ATQB (CRC ignored)
++    uint8_t image[77];
++    memset(image, 0, sizeof(image));
++    image[5] = 0xCE; image[6] = 0xAB; image[7] = 0x14;  // CEPAS magic
++    memcpy(&image[8], out, 12);               // ATQB at offset 8
++    bool wrote = nfc_st25tb_set_image(image);
++    tag_emulation_save();
++    NRF_LOG_INFO("Offline CEPAS cloned to slot %d", target);
++    return wrote;   // caller shows feedback
++}
++#endif
++
++/* Unmistakable offline-clone result: 3 clear flashes of ALL LEDs so you always
++ * know the outcome. Green = a card was cloned into a slot; red = nothing read. */
++static void clone_feedback(bool ok) {
++    uint32_t *leds = hw_get_led_array();
++    set_slot_light_color(ok ? RGB_GREEN : RGB_RED);
++    for (int n = 0; n < 3; n++) {
++        for (int i = 0; i < RGB_LIST_NUM; i++) nrf_gpio_pin_set(leds[i]);
++        bsp_delay_ms(180);
++        for (int i = 0; i < RGB_LIST_NUM; i++) nrf_gpio_pin_clear(leds[i]);
++        bsp_delay_ms(140);
+     }
+ }
+ 
+@@ -851,7 +924,10 @@ static void btn_fn_copy_ic_uid(void) {
+     }
+ 
+     btn_fn_copy_lf(slot_now, tag_types.tag_lf);
+-    btn_fn_copy_hf(slot_now, tag_types.tag_hf);
++    // Try Type A first; if no Type-A card was copied, fall back to Type B (CEPAS).
++    bool cloned = btn_fn_copy_hf(slot_now, tag_types.tag_hf);
++    if (!cloned) cloned = btn_fn_copy_cepas(slot_now);
++    clone_feedback(cloned);   // 3x green = cloned, 3x red = nothing read
+ 
+     // keep reader mode or exit reader mode.
+     if (!is_in_reader_mode) {
 diff --git a/firmware/application/src/data_cmd.h b/firmware/application/src/data_cmd.h
 index cf89f61..af353a3 100644
 --- a/firmware/application/src/data_cmd.h
