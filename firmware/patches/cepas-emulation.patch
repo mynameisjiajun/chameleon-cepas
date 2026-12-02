@@ -321,7 +321,7 @@ index 0732727..62d5e18 100644
      STB_TX_SOF_ZEROS = 11,
      STB_TX_EOF_ZEROS = 11,
 diff --git a/firmware/application/src/rfid/reader/hf/hf_radio.c b/firmware/application/src/rfid/reader/hf/hf_radio.c
-index 2ae4f74..561b882 100644
+index 2ae4f74..3306015 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_radio.c
 +++ b/firmware/application/src/rfid/reader/hf/hf_radio.c
 @@ -101,6 +101,10 @@ static receive_window_t receive_window(size_t expected, bool hardware_tx) {
@@ -344,7 +344,7 @@ index 2ae4f74..561b882 100644
          return STATUS_PAR_ERR;
      }
      if (!rc522_raw_ready()) return STATUS_HF_ERR_STAT;
-@@ -290,6 +294,118 @@ bool hf_radio_expired(void) {
+@@ -290,6 +294,109 @@ bool hf_radio_expired(void) {
      return operation_elapsed >= operation_limit - HF_READER_CLEANUP_RESERVE_MS * HF_READER_CYCLES_PER_MS;
  }
  
@@ -403,6 +403,7 @@ index 2ae4f74..561b882 100644
 +    transfer.sample_count = 1024;
 +    transfer.hardware_tx = false;
 +    transfer.live = false;
++    rc522_raw_set_capture_delay(0);          /* ATTRIB answers immediately */
 +    rc522_raw_exchange(&transfer); /* TX ATTRIB + capture 1024 samples */
 +    chain_got1 = 1;
 +    
@@ -414,21 +415,12 @@ index 2ae4f74..561b882 100644
 +    transfer.data = tx_frame;
 +    transfer.length = chain_len2 + 2;
 +    transfer.sample_count = NFCB_ATQB_IQ_SAMPLES;
-+    if (chain_delay_us == 0) {
-+        /* Proven path (clone button): TX + capture immediately. */
-+        rc522_raw_exchange(&transfer);
-+    } else {
-+        /* Diagnostic: TX the I-block, wait chain_delay_us into the card's FWT,
-+         * then capture a window later in time to catch a delayed response. */
-+        rc522_raw_send(&transfer);
-+        uint32_t t0 = DWT->CYCCNT;
-+        while ((uint32_t)(DWT->CYCCNT - t0) < chain_delay_us * 64u) { }
-+        rc522_raw_capture(transfer.samples, NFCB_ATQB_IQ_SAMPLES);
-+        uint32_t t1 = DWT->CYCCNT;
-+        while (rc522_raw_available() < NFCB_ATQB_IQ_SAMPLES &&
-+               (uint32_t)(DWT->CYCCNT - t1) < 12000u * 64u) { }
-+        rc522_raw_capture_stop();
-+    }
++    /* Delay the I-block capture (if set) so we look later in time for a response
++     * that arrives after the card's processing delay. Reset after so REQB/ATTRIB
++     * elsewhere stay immediate. */
++    rc522_raw_set_capture_delay(chain_delay_us);
++    rc522_raw_exchange(&transfer);
++    rc522_raw_set_capture_delay(0);
 +}
 +
 +uint16_t hf_radio_chain_exchange(
@@ -440,8 +432,7 @@ index 2ae4f74..561b882 100644
 +    memcpy(chain_buf2, f2, l2); chain_len2 = l2; chain_exp2 = e2;
 +    chain_got1 = chain_got2 = 0;
 +    transfer.samples = hf_iq_prepare(false);
-+    bool ran = rf_timeslot_run(READER_EXCHANGE_SLOT_US + chain_delay_us, true,
-+                               chain_delay_us != 0, chain_window);
++    bool ran = rf_timeslot_run(READER_EXCHANGE_SLOT_US, true, false, chain_window);
 +    
 +    if (chain_got1) memcpy(r1, chain_rsp1, chain_got1);
 +    *n1 = chain_got1;
@@ -527,7 +518,7 @@ index 5e8a3f8..5298f3e 100644
      unsigned total = etu_sample(12 + expected * 10 + 10);
      if (count < total)
 diff --git a/firmware/application/src/rfid/reader/hf/nfcb_reader.c b/firmware/application/src/rfid/reader/hf/nfcb_reader.c
-index 02554c4..364a30b 100644
+index 02554c4..56c1c20 100644
 --- a/firmware/application/src/rfid/reader/hf/nfcb_reader.c
 +++ b/firmware/application/src/rfid/reader/hf/nfcb_reader.c
 @@ -1,32 +1,381 @@
@@ -863,8 +854,8 @@ index 02554c4..364a30b 100644
 +    memcpy(&output[pos], atqb, 14); pos += 14;
 +
 +    static const uint8_t sel[8] = {0x02, 0x00,0xA4,0x00,0x00,0x02,0x40,0x00};
-+    /* Cover the card's full FWT (~77 ms), not just the first 40 ms. */
-+    static const uint8_t delays_ms[] = {0, 8, 16, 24, 32, 40, 50, 60, 72};
++    /* Delay + 8ms capture must fit the 25ms timeslot, so sweep 0..14 ms first. */
++    static const uint8_t delays_ms[] = {0, 3, 6, 9, 12, 14};
 +
 +    for (unsigned k = 0; k < sizeof(delays_ms); k++) {
 +        if (nfcb_reqb(atqb)) continue;
@@ -930,7 +921,7 @@ index 8a52fc0..61a60d6 100644
  #define NFCB_TX_SOF_SYMBOLS 12u
  #define NFCB_TX_SOF_LOW_SYMBOLS 10u
 diff --git a/firmware/application/src/rfid/reader/hf/rc522_raw.c b/firmware/application/src/rfid/reader/hf/rc522_raw.c
-index 8fed9b8..4f2b565 100644
+index 8fed9b8..ff1e8a2 100644
 --- a/firmware/application/src/rfid/reader/hf/rc522_raw.c
 +++ b/firmware/application/src/rfid/reader/hf/rc522_raw.c
 @@ -49,7 +49,7 @@ enum {
@@ -942,6 +933,40 @@ index 8fed9b8..4f2b565 100644
      SOFTWARE_N_CONDUCTANCE = 0x88,
      NFC_A_TX_AUTO = 0x40,
      NFC_A_MODE = 0x3d,
+@@ -266,6 +266,12 @@ static void prepare_receive(void) {
+     write_register(CommandReg, PCD_RECEIVE);
+ }
+ 
++/* Diagnostic: optional delay (us) after TX, before the capture, so a reader
++ * exchange can look LATER in time for a response that arrives after the card's
++ * processing delay (CEPAS FWT ~77 ms). 0 = normal (immediate). */
++static uint32_t capture_delay_us = 0;
++void rc522_raw_set_capture_delay(uint32_t us) { capture_delay_us = us; }
++
+ void rc522_raw_exchange(const rc522_raw_transfer_t *transfer) {
+     hardware_tx = transfer->hardware_tx;
+     dma_rx = transfer->samples;
+@@ -276,6 +282,7 @@ void rc522_raw_exchange(const rc522_raw_transfer_t *transfer) {
+     if (transfer->live) memset(dma_rx, 0, transfer->sample_count + 1u);
+     if (frontend_protocol == RC522_RAW_NFCV) nfcv_tx(transfer->data, transfer->length);
+     else nfcb_tx(transfer->data, transfer->length);
++    if (!transfer->live && capture_delay_us) delay_us(capture_delay_us);
+     if (transfer->live) start_dma(transfer->sample_count);
+     else sample_dma(transfer->sample_count);
+ }
+diff --git a/firmware/application/src/rfid/reader/hf/rc522_raw.h b/firmware/application/src/rfid/reader/hf/rc522_raw.h
+index f8efe36..c2eaf95 100644
+--- a/firmware/application/src/rfid/reader/hf/rc522_raw.h
++++ b/firmware/application/src/rfid/reader/hf/rc522_raw.h
+@@ -35,6 +35,8 @@ void rc522_raw_depth(bool deeper);
+ 
+ /* Complete hardware sequences; callers own timeslot selection and framing. */
+ void rc522_raw_exchange(const rc522_raw_transfer_t *transfer);
++/* Diagnostic: delay (us) after TX before capture in rc522_raw_exchange; 0 = off. */
++void rc522_raw_set_capture_delay(uint32_t us);
+ void rc522_raw_write(const rc522_raw_transfer_t *transfer);
+ void rc522_raw_tearoff(const rc522_raw_transfer_t *transfer, uint32_t delay_us);
+ void rc522_raw_reset(void);
 diff --git a/firmware/application/src/rfid/st25tb/model.c b/firmware/application/src/rfid/st25tb/model.c
 index d11ea0b..422e865 100644
 --- a/firmware/application/src/rfid/st25tb/model.c
