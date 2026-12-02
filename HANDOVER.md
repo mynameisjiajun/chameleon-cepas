@@ -75,6 +75,45 @@ Fixed by vendoring `docs/core/<hash>/nfc_wasm.wasm` and adding `<meta name="cham
 content="./">` so it loads from our own GitHub Pages. Re-vendor after any web rebuild that changes
 the hash (see `.cache/web/cdn/core/` in the build tree). Hardnested tables (~8.5 MB) remain CDN-only.
 
+## I-block BREAKTHROUGH LEAD (2026-12-02) — FWT, not a wall. UNCONFIRMED, test when home.
+Earlier we concluded the card is "silent" to I-blocks (flat IQ). Re-examining: **S(DESELECT)
+WORKED** (decoded C2+CRC) — so the SDR CAN do a post-ATTRIB TX+RX. Then we decoded the card's
+OWN ATQB and found the answer:
+
+- Card ATQB = `50 DC5984D9 1C000011 778185`. Protocol-Info byte 3 = `0x85` -> **FWI = 8**
+  -> **FWT ≈ 77 ms** (max time the card may take to answer a command).
+- Our capture window after the I-block = **8192 samples @ ~1 MS/s = ~8 ms**. We quit ~9x too early.
+- Fits ALL evidence: ATTRIB + S(DESELECT) answer instantly (caught in 8 ms); an I-block (SELECT)
+  makes the card PROCESS the APDU, so it answers LATE (after our 8 ms window) -> we see "flat".
+  The card was probably answering all along; we stopped recording.
+
+**This is very likely a capture-window bug, not a hardware limit. Fixable in firmware.**
+
+### Diagnostic built + flashed (NOT yet confirmed — needs card on antenna, USB, not BLE)
+- `hf_radio.c`: added `hf_radio_set_chain_delay(us)` + `hf_radio_last_samples()`. When delay!=0,
+  the chain does `rc522_raw_send(iblock)` -> wait `delay` -> `rc522_raw_capture()` (looks later in
+  time), with an EXTENDED timeslot. **Delay 0 = byte-identical old path, so the clone button is
+  unaffected.**
+- `nfcb_reader.c` `nfcb_debug` (DEBUG cmd 2317) rewritten as a **delay sweep**: delays {0,5,10,15,
+  20,25,30,40} ms, reporting per delay: `delay_ms, peak(I-swing), decoded_bytes`.
+- Host tool: **`tools/cepas_fwt_sweep.py`** — run it with the card on the antenna.
+- The device is CURRENTLY flashed with this sweep firmware (it also still has clone+white-anim).
+  The sweep firmware source lives in `/tmp/ChameleonUnleashed` and is committed on branch
+  **`diag/fwt-sweep`** (main stays at the production clone build).
+
+### HOW TO TEST (when home)
+1. Card flat on antenna, device on **USB (not Bluetooth)**.
+2. `python3 tools/cepas_fwt_sweep.py`
+3. Read the table: a **peak that jumps up at some delay** (e.g. 10-20 ms) = the card answers there.
+
+### FWT FIX PLAN (if the sweep confirms a late response)
+Make the real read (`nfcb_cepas_read` / `nfcb_apdu_exchange`) **capture at/after the delay that
+worked**, or capture several back-to-back windows out to ~FWT and decode each, instead of one 8 ms
+window. Then the SELECT -> read-purse -> read-history APDUs (already in `nfcb_reader.c`) should get
+responses, and the existing `cepas_read.py` parser decodes balance/CAN/history.
+If the sweep shows NO peak at any delay up to 40 ms: extend delays further, or the card really does
+reject our I-block bytes -> compare against Proxmark3 `cmdhf14b.c` / `iso14443b.c`.
+
 ## GitHub Repos Referenced
 | Repo | What it has |
 |---|---|
