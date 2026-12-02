@@ -130,6 +130,25 @@ docker run --platform linux/amd64 --rm -v "$(pwd):/workdir" cu-build \
 - [Metrodroid](https://github.com/metrodroid/metrodroid) — CEPAS protocol reference
 - SS 518:2014 Amendment 1 — CEPAS 2.0/3.0 specification
 
+## Offline clone button (CEPAS, no computer)
+
+Long-press **Button A** to clone the card on the antenna straight into a slot, with no
+computer:
+
+1. It tries a **Type-A** UID clone first; if no Type-A card is there, it reads the
+   **Type-B / CEPAS** card and saves it to the **first empty slot**, then switches to it
+   so it emulates the new card immediately.
+2. Feedback is unmistakable: **3× green flash = cloned**, **3× red flash = nothing read**.
+
+**One rule:** do it on **USB or battery (standalone)** — **not while connected to a phone
+over Bluetooth.** The CEPAS read is a ~8 ms software-defined-radio capture that can't run
+while a BLE link holds the radio (same reason CEPAS *scanning* needs USB — see below). Off
+Bluetooth, it works.
+
+Button config is the stock one and can be changed from the web app's settings (the clone
+uses the normal CLONE function, which now also handles Type B):
+`Button A: short = next slot, long = CLONE` · `Button B: short = prev slot, long = battery`.
+
 ## Known Limitations
 
 - **I-block APDU exchange (blocked at the card, not the decoder)**: REQB, ATTRIB and S(DESELECT) all work — the card enters ISO 14443-4 and answers S-blocks. But it stays **RF-silent** to I-blocks (even a 1-byte PCB-only I-block). Confirmed by dumping the raw IQ envelope after the I-block TX: it's flat noise, i.e. the card never transmits a response, so this is **not** a decoder/frame-size problem. The card simply refuses our I-blocks (likely needs higher-layer framing/keys we don't have). Purse/history reading is abandoned as a result.
