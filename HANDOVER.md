@@ -195,3 +195,24 @@ Flow in `chain_window` callback:
 1. TX ATTRIB + capture 1024 IQ samples (~1ms)
 2. TX I-block immediately + capture 8192 IQ samples (~8ms)
 3. After timeslot: decode I-block response from captured samples
+
+## FWT sweep — session status (2026-12-02, resume here)
+STATUS: FWT hypothesis still UNCONFIRMED. The delay-sweep diagnostic only ever emits the
+**delay-0 row** (peak ~2-9, no response in first 8 ms). Delays 3-72 ms produce no rows across
+multiple runs — a **harness bug in `nfcb_debug`**: iterations after k=0 hit the in-loop
+`if (nfcb_reqb(atqb)) continue;` (REQB failing or radio left in a bad state between chain calls),
+so they're silently skipped. NOT proof the card is silent — we just never looked past 8 ms.
+
+Working delay mechanism IS in place (committed on branch `diag/fwt-sweep`):
+- `rc522_raw.c`: `rc522_raw_set_capture_delay(us)` inserts a delay after TX, before the proven
+  `sample_dma`, in `rc522_raw_exchange` (0 = normal).
+- `hf_radio.c` `chain_window`: sets delay 0 for ATTRIB, `chain_delay_us` for the I-block, resets after.
+- `nfcb_debug` sweeps delays {0,3,6,9,12,14}; `tools/cepas_fwt_sweep.py` prints peak/row.
+
+NEXT SESSION (small fix):
+1. In `nfcb_debug`, output a row for EVERY delay even when `nfcb_reqb` fails (emit delay_ms + a
+   status byte instead of `continue`), so we SEE why rows 2-6 are skipped.
+2. If REQB is failing between chains, re-init/settle the radio per iteration (or call
+   hf_radio_open/close around each), or do one REQB+ATTRIB and sweep only the I-block capture delay.
+3. Then read the populated table: a peak jump at some delay = card answers late → wire that delay
+   into `nfcb_cepas_read`'s I-block exchange via `rc522_raw_set_capture_delay` → read the purse.
