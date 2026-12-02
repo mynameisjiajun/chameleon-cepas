@@ -321,7 +321,7 @@ index 0732727..62d5e18 100644
      STB_TX_SOF_ZEROS = 11,
      STB_TX_EOF_ZEROS = 11,
 diff --git a/firmware/application/src/rfid/reader/hf/hf_radio.c b/firmware/application/src/rfid/reader/hf/hf_radio.c
-index 2ae4f74..795b515 100644
+index 2ae4f74..561b882 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_radio.c
 +++ b/firmware/application/src/rfid/reader/hf/hf_radio.c
 @@ -101,6 +101,10 @@ static receive_window_t receive_window(size_t expected, bool hardware_tx) {
@@ -344,7 +344,7 @@ index 2ae4f74..795b515 100644
          return STATUS_PAR_ERR;
      }
      if (!rc522_raw_ready()) return STATUS_HF_ERR_STAT;
-@@ -290,6 +294,95 @@ bool hf_radio_expired(void) {
+@@ -290,6 +294,118 @@ bool hf_radio_expired(void) {
      return operation_elapsed >= operation_limit - HF_READER_CLEANUP_RESERVE_MS * HF_READER_CYCLES_PER_MS;
  }
  
@@ -384,6 +384,15 @@ index 2ae4f74..795b515 100644
 +static uint8_t chain_rsp1[24], chain_rsp2[70];
 +static size_t chain_got1, chain_got2;
 +
++/* Diagnostic: when non-zero, the chain waits this long (us) AFTER the I-block TX
++ * before capturing, so we can look later in time for a response that arrives after
++ * the card's processing delay (CEPAS FWT can be ~77 ms, far past the 8 ms window).
++ * Default 0 keeps the clone-button path byte-identical. */
++static uint32_t chain_delay_us = 0;
++void hf_radio_set_chain_delay(uint32_t us) { chain_delay_us = us; }
++/* Expose the last chain capture buffer (nibble-packed I/Q) for diagnostics. */
++const uint8_t *hf_radio_last_samples(void) { return transfer.samples; }
++
 +static void chain_window(void) {
 +    /* TX ATTRIB — don't decode, just wait for card to process it */
 +    memcpy(tx_frame, chain_buf1, chain_len1);
@@ -405,8 +414,21 @@ index 2ae4f74..795b515 100644
 +    transfer.data = tx_frame;
 +    transfer.length = chain_len2 + 2;
 +    transfer.sample_count = NFCB_ATQB_IQ_SAMPLES;
-+    /* Call rc522_raw_exchange which does prepare_receive + settle + TX + capture */
-+    rc522_raw_exchange(&transfer);
++    if (chain_delay_us == 0) {
++        /* Proven path (clone button): TX + capture immediately. */
++        rc522_raw_exchange(&transfer);
++    } else {
++        /* Diagnostic: TX the I-block, wait chain_delay_us into the card's FWT,
++         * then capture a window later in time to catch a delayed response. */
++        rc522_raw_send(&transfer);
++        uint32_t t0 = DWT->CYCCNT;
++        while ((uint32_t)(DWT->CYCCNT - t0) < chain_delay_us * 64u) { }
++        rc522_raw_capture(transfer.samples, NFCB_ATQB_IQ_SAMPLES);
++        uint32_t t1 = DWT->CYCCNT;
++        while (rc522_raw_available() < NFCB_ATQB_IQ_SAMPLES &&
++               (uint32_t)(DWT->CYCCNT - t1) < 12000u * 64u) { }
++        rc522_raw_capture_stop();
++    }
 +}
 +
 +uint16_t hf_radio_chain_exchange(
@@ -418,7 +440,8 @@ index 2ae4f74..795b515 100644
 +    memcpy(chain_buf2, f2, l2); chain_len2 = l2; chain_exp2 = e2;
 +    chain_got1 = chain_got2 = 0;
 +    transfer.samples = hf_iq_prepare(false);
-+    bool ran = rf_timeslot_run(READER_EXCHANGE_SLOT_US, true, false, chain_window);
++    bool ran = rf_timeslot_run(READER_EXCHANGE_SLOT_US + chain_delay_us, true,
++                               chain_delay_us != 0, chain_window);
 +    
 +    if (chain_got1) memcpy(r1, chain_rsp1, chain_got1);
 +    *n1 = chain_got1;
@@ -441,10 +464,10 @@ index 2ae4f74..795b515 100644
      if (profile == RADIO_NFCV || !data || !length || length > NFCB_TX_MAX_FRAME_BYTES - HF_READER_CRC_BYTES ||
              !rc522_raw_ready() || hf_radio_expired()) {
 diff --git a/firmware/application/src/rfid/reader/hf/hf_radio.h b/firmware/application/src/rfid/reader/hf/hf_radio.h
-index 3eb851e..ce133e9 100644
+index 3eb851e..561ae60 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_radio.h
 +++ b/firmware/application/src/rfid/reader/hf/hf_radio.h
-@@ -39,5 +39,18 @@ typedef struct {
+@@ -39,5 +39,23 @@ typedef struct {
  void hf_radio_tearoff_timing(bool enabled);
  hf_tearoff_timing_t hf_radio_tearoff_timing_result(void);
  
@@ -453,6 +476,11 @@ index 3eb851e..ce133e9 100644
 +    const uint8_t *f1, size_t l1, size_t e1,
 +    const uint8_t *f2, size_t l2, size_t e2,
 +    uint8_t *r1, size_t *n1, uint8_t *r2, size_t *n2);
++
++/* Diagnostic: delay (us) after the I-block TX before capturing; 0 = immediate. */
++void hf_radio_set_chain_delay(uint32_t us);
++/* Diagnostic: last chain capture buffer (nibble-packed signed 4-bit I/Q). */
++const uint8_t *hf_radio_last_samples(void);
 +
  /* Send a Type B command without a reply, preserving its settling interval. */
  bool hf_radio_send(const uint8_t *data, size_t length);
@@ -499,10 +527,10 @@ index 5e8a3f8..5298f3e 100644
      unsigned total = etu_sample(12 + expected * 10 + 10);
      if (count < total)
 diff --git a/firmware/application/src/rfid/reader/hf/nfcb_reader.c b/firmware/application/src/rfid/reader/hf/nfcb_reader.c
-index 02554c4..6efe66d 100644
+index 02554c4..e8a4fc3 100644
 --- a/firmware/application/src/rfid/reader/hf/nfcb_reader.c
 +++ b/firmware/application/src/rfid/reader/hf/nfcb_reader.c
-@@ -1,32 +1,406 @@
+@@ -1,32 +1,380 @@
 +/* SPDX-License-Identifier: GPL-3.0-only */
 +/* NFC-B reader: ISO14443B identification + CEPAS (Singapore EZ-Link / NETS)
 + *
@@ -817,12 +845,16 @@ index 02554c4..6efe66d 100644
 +/* Debug: REQB → ATTRIB → S(DESELECT) + REQB → ATTRIB → I-block
 + * Returns raw results for every step so we can see exactly what happens.
 + * Output: step_results[] where each step = status(2) + received(2) + data(up to 14) */
++/* FWT delay sweep: for each delay, do ATTRIB + I-block SELECT, then capture the
++ * window starting `delay` ms after the I-block TX, and report the signal peak +
++ * any decoded bytes. The delay where the peak jumps up = when the card actually
++ * answers the I-block (its FWT can be ~77 ms, far past the 8 ms immediate window).
++ * Output: 0x01, reqb_hi, reqb_lo, ATQB(14), then per delay: delay_ms, peak, got. */
 +static uint16_t nfcb_debug(uint8_t *output, uint16_t *size) {
 +    uint8_t atqb[NFCB_ATQB_BYTES];
 +    uint16_t status;
 +    size_t pos = 0;
 +
-+    /* Step 1: REQB */
 +    status = nfcb_reqb(atqb);
 +    output[pos++] = 0x01;
 +    output[pos++] = (uint8_t)(status >> 8);
@@ -830,59 +862,29 @@ index 02554c4..6efe66d 100644
 +    if (status) { *size = pos; return STATUS_HF_TAG_OK; }
 +    memcpy(&output[pos], atqb, 14); pos += 14;
 +
-+    /* Step 2: ATTRIB + I-block SELECT in single timeslot.
-+     * Try every response size 3-30 with fresh REQB+ATTRIB each time. */
-+    /* Try minimal I-block first (just PCB, no data) — expect R(NAK) = 3 bytes */
-+    uint8_t iblock_min[1] = {0x02}; /* PCB only */
-+    uint8_t iblock_full[10];
-+    iblock_full[0] = 0x02;
-+    static const uint8_t sel[] = {0x00,0xA4,0x00,0x00,0x02,0x40,0x00};
-+    memcpy(&iblock_full[1], sel, 7);
++    static const uint8_t sel[8] = {0x02, 0x00,0xA4,0x00,0x00,0x02,0x40,0x00};
++    static const uint8_t delays_ms[] = {0, 5, 10, 15, 20, 25, 30, 40};
 +
-+    uint8_t best_reply[70];
-+    size_t best_recv = 0;
-+    size_t winning_size = 0;
-+
-+    /* Test 1: Minimal I-block (1 byte) — response should be 3 bytes R-block */
-+    status = nfcb_reqb(atqb);
-+    if (status == 0) {
++    for (unsigned k = 0; k < sizeof(delays_ms); k++) {
++        if (nfcb_reqb(atqb)) continue;
 +        uint8_t att[9] = { NFCB_ATTRIB, atqb[1], atqb[2], atqb[3], atqb[4],
 +                           0x00, 0x08, 0x01, 0x00 };
-+        uint8_t ar[24], ir[70];
-+        size_t an = 0, in2 = 0;
-+        hf_radio_chain_exchange(att, 9, 3, iblock_min, 1, 3, ar, &an, ir, &in2);
-+        if (in2 > 0) {
-+            best_recv = in2;
-+            winning_size = 3;
-+            memcpy(best_reply, ir, in2);
++        uint8_t ar[24], ir[70]; size_t an = 0, in2 = 0;
++        hf_radio_set_chain_delay((uint32_t)delays_ms[k] * 1000u);
++        hf_radio_chain_exchange(att, 9, 3, sel, 8, 5, ar, &an, ir, &in2);
++        /* Peak I-swing across the captured window = "is there a response here". */
++        const uint8_t *s = hf_radio_last_samples() + 1;
++        int imin = 127, imax = -128;
++        for (unsigned i = 0; i < 8192; i++) {
++            int iv = (int8_t)s[i] >> 4;
++            if (iv < imin) imin = iv;
++            if (iv > imax) imax = iv;
 +        }
++        output[pos++] = delays_ms[k];
++        output[pos++] = (uint8_t)(imax - imin);
++        output[pos++] = (uint8_t)in2;
 +    }
-+
-+    /* Test 2: If minimal worked, try full SELECT with sizes 3-70 */
-+    if (!best_recv) {
-+        for (size_t try_sz = 3; try_sz <= 70 && !best_recv; try_sz++) {
-+        status = nfcb_reqb(atqb);
-+        if (status) continue;
-+        uint8_t att[9] = { NFCB_ATTRIB, atqb[1], atqb[2], atqb[3], atqb[4],
-+                           0x00, 0x08, 0x01, 0x00 };
-+        uint8_t ar[24], ir[70];
-+        size_t an = 0, in2 = 0;
-+        hf_radio_chain_exchange(att, 9, 3, iblock_full, 8, try_sz, ar, &an, ir, &in2);
-+        if (in2 > 0) {
-+            best_recv = in2;
-+            winning_size = try_sz;
-+            memcpy(best_reply, ir, in2);
-+        }
-+    }
-+    } /* end Test 2 */
-+
-+    output[pos++] = 0x06;
-+    output[pos++] = (best_recv > 0) ? 0x00 : 0x00;
-+    output[pos++] = (best_recv > 0) ? 0x00 : 0x01;
-+    output[pos++] = (uint8_t)best_recv;
-+    output[pos++] = (uint8_t)winning_size;
-+    for (size_t i = 0; i < best_recv && i < 30 && pos < HF_READER_OUTPUT_BYTES; i++)
-+        output[pos++] = best_reply[i];
++    hf_radio_set_chain_delay(0);   /* restore immediate path for the clone button */
 +
 +    *size = pos;
 +    return STATUS_HF_TAG_OK;
