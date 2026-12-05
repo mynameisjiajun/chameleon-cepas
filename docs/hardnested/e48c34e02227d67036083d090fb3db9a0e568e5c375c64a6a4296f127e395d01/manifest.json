@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "abi": 1,
+  "tablePack": {
+    "path": "hardnested.tables.knhp",
+    "size": 8561925,
+    "sha256": "c012b3fb503e914e5d2484f46f28f7b309ea385fb697b240ca4a6aa44c1c9805"
+  },
+  "modules": {
+    "scalar": {
+      "path": "e48c34e02227d67036083d090fb3db9a0e568e5c375c64a6a4296f127e395d01/hardnested-scalar.wasm",
+      "size": 416447,
+      "sha256": "22de634456efaa6f54b15480dd4ad2aed92c2ecab491b12cd2a951e55a4bf239"
+    },
+    "simd": {
+      "path": "e48c34e02227d67036083d090fb3db9a0e568e5c375c64a6a4296f127e395d01/hardnested-simd.wasm",
+      "size": 424873,
+      "sha256": "7c3e59840eeb13c871fe56a1ec97ee7cfeab188c576a54efb8b0948403622f16"
+    }
+  }
+}
