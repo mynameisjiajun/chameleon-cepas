@@ -68,7 +68,7 @@ index 3afa1e6..4d0440d 100644
      {    DATA_CMD_ST25TB_READ_BLOCK,            NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_DUMP,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
 diff --git a/firmware/application/src/app_main.c b/firmware/application/src/app_main.c
-index cb83833..28e0a39 100644
+index cb83833..59cf706 100644
 --- a/firmware/application/src/app_main.c
 +++ b/firmware/application/src/app_main.c
 @@ -47,6 +47,14 @@ NRF_LOG_MODULE_REGISTER();
@@ -228,7 +228,7 @@ index cb83833..28e0a39 100644
          char *nick = "cloned";
          uint8_t nick_buffer[36];
          nick_buffer[0] = strlen(nick);
-@@ -827,10 +917,105 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+@@ -827,10 +917,110 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
          fds_slot_record_map_t map_info;
          get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_HF, &map_info);
          fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
@@ -279,6 +279,11 @@ index cb83833..28e0a39 100644
 +         * is visible for the whole (multi-second) retry window, then green/red. */
 +        if (attempt & 1) nrf_gpio_pin_set(LED_FIELD); else nrf_gpio_pin_clear(LED_FIELD);
 +        size = 0;
++        /* Mirror the (working) USB path hf_reader_command(): set the rc522 raw
++         * capture depth BEFORE opening. Without this, after the Type-A reader
++         * init earlier in the cascade the SDR capture is in the wrong mode and
++         * the NFC-B/CEPAS decode fails every time -> button clone never catches. */
++        hf_radio_depth(false);
 +        if (hf_radio_open(false)) {  // false = NFC-B (not vicinity/NFC-V)
 +            uint16_t st = nfcb_reader_command(DATA_CMD_HF14B_SCAN, NULL, out, &size);
 +            hf_radio_close();
@@ -337,7 +342,7 @@ index cb83833..28e0a39 100644
      }
  }
  
-@@ -850,8 +1035,12 @@ static void btn_fn_copy_ic_uid(void) {
+@@ -850,8 +1040,12 @@ static void btn_fn_copy_ic_uid(void) {
          NRF_LOG_INFO("Start reader mode to offline copy.")
      }
  
