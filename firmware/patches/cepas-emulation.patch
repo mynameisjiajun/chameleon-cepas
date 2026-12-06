@@ -350,6 +350,27 @@ index cf89f61..af353a3 100644
  
  #define DATA_CMD_HF15_GET_IMAGE                 (4300)
  #define DATA_CMD_HF15_SET_IMAGE                 (4301)
+diff --git a/firmware/application/src/rfid/nfctag/hf/mf1_emulator_crypto.c b/firmware/application/src/rfid/nfctag/hf/mf1_emulator_crypto.c
+index 7a84a90..b1402ca 100644
+--- a/firmware/application/src/rfid/nfctag/hf/mf1_emulator_crypto.c
++++ b/firmware/application/src/rfid/nfctag/hf/mf1_emulator_crypto.c
+@@ -1,5 +1,10 @@
+ #include "mf1_emulator_crypto.h"
+ #include "parity.h"
++#include "nfc_mf1.h"
++
++/* When FAST_SIM (stock ChameleonMini-style Crypto1) is enabled, this custom
++ * deferred-crypto engine is unused. Compile it out to reclaim FLASH/RAM. */
++#ifndef NFC_MF1_FAST_SIM
+ 
+ /* Crypto1's two four-input Boolean functions: bit n is the output for input n.
+  * The five nibbles of odd use A, B, A, A, B, producing bits 4 through 0 of
+@@ -194,3 +199,5 @@ bool mf1_emulator_authenticate(struct Crypto1State *state, const uint8_t reader[
+     }
+     return true;
+ }
++
++#endif /* !NFC_MF1_FAST_SIM */
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_14a.c b/firmware/application/src/rfid/nfctag/hf/nfc_14a.c
 index c2c0b21..7dddeec 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_14a.c
@@ -396,6 +417,23 @@ index 2235813..0b8f0e9 100644
      p_mf1_information->config.mode_block_write = NFC_TAG_MF1_WRITE_NORMAL;
      p_mf1_information->config.detection_enable = false;
      p_mf1_information->config.field_off_do_reset = false;
+diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h b/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h
+index 8959070..1bd8eb2 100644
+--- a/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h
++++ b/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h
+@@ -6,7 +6,11 @@
+ 
+ // Exchange space for time.
+ // Fast simulate enable(Implement By ChameleonMini Repo)
+-// #define NFC_MF1_FAST_SIM
++// ENABLED: the fork's custom deferred-crypto engine breaks real Mifare auth
++// (reader anticollision OK -> field detect/white light, but AUTH fails so
++// access-control doors reject the clone). FAST_SIM = stock ChameleonMini-style
++// synchronous Crypto1, which is confirmed working on stock firmware.
++#define NFC_MF1_FAST_SIM
+ 
+ #define NFC_TAG_MF1_DATA_SIZE   16
+ #define NFC_TAG_MF1_FRAME_SIZE  (NFC_TAG_MF1_DATA_SIZE + NFC_TAG_14A_CRC_LENGTH)
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c b/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
 index 057fc72..3492451 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_st25tb.c
@@ -494,6 +532,18 @@ index 0732727..62d5e18 100644
      STB_TX_LEADING_ONES = 16,
      STB_TX_SOF_ZEROS = 11,
      STB_TX_EOF_ZEROS = 11,
+diff --git a/firmware/application/src/rfid/nfctag/tag_persistence.c b/firmware/application/src/rfid/nfctag/tag_persistence.c
+index 59c0221..bdebe12 100644
+--- a/firmware/application/src/rfid/nfctag/tag_persistence.c
++++ b/firmware/application/src/rfid/nfctag/tag_persistence.c
+@@ -1,6 +1,7 @@
+ #include "tag_persistence.h"
+ 
+ #include "fds_ids.h"
++#include "app_error.h"
+ 
+ #define NRF_LOG_MODULE_NAME tag_persistence
+ #include "nrf_log.h"
 diff --git a/firmware/application/src/rfid/reader/hf/hf_radio.c b/firmware/application/src/rfid/reader/hf/hf_radio.c
 index 2ae4f74..795b515 100644
 --- a/firmware/application/src/rfid/reader/hf/hf_radio.c
@@ -1212,6 +1262,28 @@ index ec55afd..f0c6035 100644
                 "Regenerate the repair class when request or run bounds change");
  
  static const repair_entry_t repair_entries[] = {
+diff --git a/firmware/application/src/rgb_marquee.c b/firmware/application/src/rgb_marquee.c
+index ee91c1d..900ffe6 100644
+--- a/firmware/application/src/rgb_marquee.c
++++ b/firmware/application/src/rgb_marquee.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ #include "nrf_gpio.h"
+ #include "hw_connect.h"
+ #include "bsp_delay.h"
+diff --git a/firmware/application/src/sdk_config.h b/firmware/application/src/sdk_config.h
+index 3a70173..86c5e87 100644
+--- a/firmware/application/src/sdk_config.h
++++ b/firmware/application/src/sdk_config.h
+@@ -7295,7 +7295,7 @@
+ // <e> NRF_LOG_ENABLED - nrf_log - Logger
+ //==========================================================
+ #ifndef NRF_LOG_ENABLED
+-#define NRF_LOG_ENABLED 1
++#define NRF_LOG_ENABLED 0
+ #endif
+ // <h> Log message pool - Configuration of log message pool
+ 
 diff --git a/firmware/application/src/services/slot_image.c b/firmware/application/src/services/slot_image.c
 index f9a2b13..5bc1cc1 100644
 --- a/firmware/application/src/services/slot_image.c
@@ -1227,6 +1299,17 @@ index f9a2b13..5bc1cc1 100644
  }
  
  /* Version 1: version, type BE16, unit bytes, memory bytes BE16, UID length,
+diff --git a/firmware/application/src/utils/delayed_reset.c b/firmware/application/src/utils/delayed_reset.c
+index 129621c..def1a96 100644
+--- a/firmware/application/src/utils/delayed_reset.c
++++ b/firmware/application/src/utils/delayed_reset.c
+@@ -1,5 +1,6 @@
+ #include "app_timer.h"
+ #include "delayed_reset.h"
++#include "nrf_nvic.h"
+ 
+ #include "nrf_log.h"
+ #include "nrf_log_ctrl.h"
 diff --git a/software/web/src/documents/hf-image.mjs b/software/web/src/documents/hf-image.mjs
 index 9fb9fcb..a0e5dc7 100644
 --- a/software/web/src/documents/hf-image.mjs
