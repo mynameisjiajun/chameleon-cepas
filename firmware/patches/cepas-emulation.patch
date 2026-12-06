@@ -434,10 +434,10 @@ index 5b2a7c5..955ed6c 100644
  void nfc_tag_14a_set_state(nfc_tag_14a_state_t state);
  void nfc_tag_14a_tx_bytes(uint8_t *data, uint32_t bytes, bool appendCrc);
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_mf1.c b/firmware/application/src/rfid/nfctag/hf/nfc_mf1.c
-index 2235813..0b8f0e9 100644
+index 2235813..447b198 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_mf1.c
 +++ b/firmware/application/src/rfid/nfctag/hf/nfc_mf1.c
-@@ -1340,7 +1340,10 @@ bool nfc_tag_mf1_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
+@@ -1340,10 +1340,18 @@ bool nfc_tag_mf1_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
      // default mf1 config
      p_mf1_information->config.mode_gen1a_magic = false;
      p_mf1_information->config.mode_gen2_magic = false;
@@ -448,7 +448,16 @@ index 2235813..0b8f0e9 100644
 +    p_mf1_information->config.use_mf1_coll_res = true;
      p_mf1_information->config.mode_block_write = NFC_TAG_MF1_WRITE_NORMAL;
      p_mf1_information->config.detection_enable = false;
-     p_mf1_information->config.field_off_do_reset = false;
+-    p_mf1_information->config.field_off_do_reset = false;
++    /* Default ON for this Ci522 clone: the nRF52 NFCT intermittently gets stuck
++     * transmitting garbage after a transaction and stays stuck until a reboot
++     * (random "sometimes emulates, sometimes dead"). Resetting the NFCT on
++     * field-lost clears it so every tap starts clean. Confirmed fix on the
++     * hotel Mifare slot. Upstream defaults false (genuine HW rarely sticks). */
++    p_mf1_information->config.field_off_do_reset = true;
+ 
+     // PRNG type defaults to WEAK (1) — real MFC LFSR, compatible with Eltis readers
+     p_mf1_information->config.prng_type = 1;
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h b/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h
 index 8959070..1bd8eb2 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_mf1.h
