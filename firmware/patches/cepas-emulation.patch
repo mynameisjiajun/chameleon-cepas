@@ -68,7 +68,7 @@ index 3afa1e6..4d0440d 100644
      {    DATA_CMD_ST25TB_READ_BLOCK,            NULL,                        cmd_processor_hf_reader,                     NULL                   },
      {    DATA_CMD_ST25TB_DUMP,                  NULL,                        cmd_processor_hf_reader,                     NULL                   },
 diff --git a/firmware/application/src/app_main.c b/firmware/application/src/app_main.c
-index cb83833..c07703a 100644
+index cb83833..28e0a39 100644
 --- a/firmware/application/src/app_main.c
 +++ b/firmware/application/src/app_main.c
 @@ -47,6 +47,14 @@ NRF_LOG_MODULE_REGISTER();
@@ -228,7 +228,7 @@ index cb83833..c07703a 100644
          char *nick = "cloned";
          uint8_t nick_buffer[36];
          nick_buffer[0] = strlen(nick);
-@@ -827,10 +917,90 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+@@ -827,10 +917,105 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
          fds_slot_record_map_t map_info;
          get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_HF, &map_info);
          fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
@@ -269,10 +269,25 @@ index cb83833..c07703a 100644
 +static bool btn_fn_copy_cepas(uint8_t cur_slot) {
 +    uint8_t out[32];
 +    uint16_t size = 0;
-+    if (!hf_radio_open(false)) return false;  // false = NFC-B (not vicinity/NFC-V)
-+    uint16_t st = nfcb_reader_command(DATA_CMD_HF14B_SCAN, NULL, out, &size);
-+    hf_radio_close();
-+    if (!(st == STATUS_HF_TAG_OK && size >= 14 && out[0] == 0x50)) {
++    /* The NFC-B/CEPAS SDR capture is marginal: a single REQB succeeds only
++     * ~1 in 30 attempts (coupling/timing). The USB tool loops; the button
++     * fired it once and almost always missed -> "nothing read" (red). Retry
++     * for a few seconds so a standalone button clone catches the card too. */
++    bool got = false;
++    for (int attempt = 0; attempt < 120 && !got; attempt++) {
++        /* Blink the RF/field light every attempt so "flashing = still scanning"
++         * is visible for the whole (multi-second) retry window, then green/red. */
++        if (attempt & 1) nrf_gpio_pin_set(LED_FIELD); else nrf_gpio_pin_clear(LED_FIELD);
++        size = 0;
++        if (hf_radio_open(false)) {  // false = NFC-B (not vicinity/NFC-V)
++            uint16_t st = nfcb_reader_command(DATA_CMD_HF14B_SCAN, NULL, out, &size);
++            hf_radio_close();
++            if (st == STATUS_HF_TAG_OK && size >= 14 && out[0] == 0x50) got = true;
++        }
++        if (!got) bsp_delay_ms(20);
++    }
++    nrf_gpio_pin_clear(LED_FIELD);
++    if (!got) {
 +        NRF_LOG_INFO("No Type-B/CEPAS tag found");
 +        return false;
 +    }
@@ -322,7 +337,7 @@ index cb83833..c07703a 100644
      }
  }
  
-@@ -850,8 +1020,12 @@ static void btn_fn_copy_ic_uid(void) {
+@@ -850,8 +1035,12 @@ static void btn_fn_copy_ic_uid(void) {
          NRF_LOG_INFO("Start reader mode to offline copy.")
      }
  
@@ -372,10 +387,22 @@ index 7a84a90..b1402ca 100644
 +
 +#endif /* !NFC_MF1_FAST_SIM */
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_14a.c b/firmware/application/src/rfid/nfctag/hf/nfc_14a.c
-index c2c0b21..7dddeec 100644
+index c2c0b21..f0c6dc2 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_14a.c
 +++ b/firmware/application/src/rfid/nfctag/hf/nfc_14a.c
-@@ -824,6 +824,13 @@ static enum  {
+@@ -220,7 +220,10 @@ uint8_t nfc_tag_14a_wrap_frame(const uint8_t *pbtTx, const size_t szTxBits, cons
+ *          pbtRxPar: The buffer of the bitstream Store after the packaging, the coupling school inspection area
+ * @retval :The data length of the bitstream packaging, note that the length of the data area is the length of the data area.retval / 8
+ */
+-uint8_t nfc_tag_14a_unwrap_frame(const uint8_t *pbtFrame, const size_t szFrameBits, uint8_t *pbtRx, uint8_t *pbtRxPar) {
++/* Return type MUST be 16-bit: this returns the de-parity'd data-bit count, which
++ * exceeds 255 for any received frame >=32 bytes. A uint8_t return wraps it mod 256,
++ * silently truncating large reader->tag frames (ISO14443-4 APDUs). Matches official. */
++uint16_t nfc_tag_14a_unwrap_frame(const uint8_t *pbtFrame, const size_t szFrameBits, uint8_t *pbtRx, uint8_t *pbtRxPar) {
+     if (szFrameBits >= 9 && szFrameBits % 9 == 0) {
+         nfc_14a_unpack_bytes(pbtFrame, szFrameBits / 9, pbtRx, pbtRxPar);
+         return (szFrameBits / 9) * 8;
+@@ -824,6 +827,13 @@ static enum  {
   * 14A field sensing enable and closed capacity to implement functions
   * @param enable Whether to make the field induction
   */
@@ -390,10 +417,15 @@ index c2c0b21..7dddeec 100644
      if (m_nfc_sense_state == NFC_SENSE_STATE_NONE || m_nfc_sense_state == NFC_SENSE_STATE_DISABLE) {
          if (enable) {
 diff --git a/firmware/application/src/rfid/nfctag/hf/nfc_14a.h b/firmware/application/src/rfid/nfctag/hf/nfc_14a.h
-index 5b2a7c5..0ef770f 100644
+index 5b2a7c5..955ed6c 100644
 --- a/firmware/application/src/rfid/nfctag/hf/nfc_14a.h
 +++ b/firmware/application/src/rfid/nfctag/hf/nfc_14a.h
-@@ -131,6 +131,7 @@ uint8_t nfc_tag_14a_unwrap_frame(const uint8_t *pbtFrame, const size_t szFrameBi
+@@ -127,10 +127,11 @@ bool nfc_tag_14a_checks_crc(uint8_t *pbtData, size_t szLen);
+ 
+ // 14A frame combination
+ uint8_t nfc_tag_14a_wrap_frame(const uint8_t *pbtTx, const size_t szTxBits, const uint8_t *pbtTxPar, uint8_t *pbtFrame);
+-uint8_t nfc_tag_14a_unwrap_frame(const uint8_t *pbtFrame, const size_t szFrameBits, uint8_t *pbtRx, uint8_t *pbtRxPar);
++uint16_t nfc_tag_14a_unwrap_frame(const uint8_t *pbtFrame, const size_t szFrameBits, uint8_t *pbtRx, uint8_t *pbtRxPar);
  
  // 14A communication control
  void nfc_tag_14a_sense_switch(bool enable);
@@ -1299,6 +1331,22 @@ index f9a2b13..5bc1cc1 100644
  }
  
  /* Version 1: version, type BE16, unit bytes, memory bytes BE16, UID length,
+diff --git a/firmware/application/src/settings.h b/firmware/application/src/settings.h
+index ef7833c..4e53366 100644
+--- a/firmware/application/src/settings.h
++++ b/firmware/application/src/settings.h
+@@ -6,9 +6,9 @@
+ #include "utils.h"
+ 
+ #define SETTINGS_CURRENT_VERSION 7
+-#define SETTINGS_SLEEP_TIMEOUT_DEFAULT_S 8   // default wake timeout in seconds (matches SLEEP_DELAY_MS_BUTTON_WAKEUP)
++#define SETTINGS_SLEEP_TIMEOUT_DEFAULT_S 60  // stay awake 60s after wake so taps hit the live radio (deep-sleep wake = reboot that eats the first tap)
+ #define SETTINGS_SLEEP_TIMEOUT_MIN_S      5
+-#define SETTINGS_SLEEP_TIMEOUT_MAX_S      60
++#define SETTINGS_SLEEP_TIMEOUT_MAX_S      120
+ #define SETTINGS_LONG_PRESS_THRESHOLD_DEFAULT_MS 1000
+ #define SETTINGS_LONG_PRESS_THRESHOLD_MIN_MS     200
+ #define BLE_PAIRING_KEY_LEN 6
 diff --git a/firmware/application/src/utils/delayed_reset.c b/firmware/application/src/utils/delayed_reset.c
 index 129621c..def1a96 100644
 --- a/firmware/application/src/utils/delayed_reset.c
@@ -1310,6 +1358,19 @@ index 129621c..def1a96 100644
  
  #include "nrf_log.h"
  #include "nrf_log_ctrl.h"
+diff --git a/firmware/application/src/utils/syssleep.h b/firmware/application/src/utils/syssleep.h
+index 26e4c8d..361a777 100644
+--- a/firmware/application/src/utils/syssleep.h
++++ b/firmware/application/src/utils/syssleep.h
+@@ -11,7 +11,7 @@
+ 
+ //           The operating state is delayed
+ #define SLEEP_DELAY_MS_BUTTON_CLICK             4000    // The sleep delay of the button click
+-#define SLEEP_DELAY_MS_FIELD_NFC_LOST           3000    // High -frequency analog card after leaving the field
++#define SLEEP_DELAY_MS_FIELD_NFC_LOST           15000   // Stay armed 15s after an HF tap so a retry tap hits the live radio (no deep-sleep reboot that eats the first exchange)
+ #define SLEEP_DELAY_MS_FIELD_125KHZ_LOST        3000    // Sleep delay after leaving the field after leaving the field
+ #define SLEEP_DELAY_MS_BLE_DISCONNECTED         4000    // BLE's sleep delay after disconnection
+ #define SLEEP_DELAY_MS_USB_POWER_DISCONNECTED   3000    // The sleep delay after the USB power supply is broken
 diff --git a/software/web/src/documents/hf-image.mjs b/software/web/src/documents/hf-image.mjs
 index 9fb9fcb..a0e5dc7 100644
 --- a/software/web/src/documents/hf-image.mjs
